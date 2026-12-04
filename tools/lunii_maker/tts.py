@@ -88,13 +88,44 @@ RAW_EXT = {"chatterbox": ".wav", "edge": ".mp3", "sapi": ".wav", "elevenlabs": "
 IMPL = {"chatterbox": _chatterbox, "edge": _edge, "sapi": _sapi, "elevenlabs": _elevenlabs}
 
 
-def synthesize(items: list[tuple[str, Path]], cfg: dict, engine: str | None = None) -> list[Path]:
-    """items: [(text, output path without caring about extension)] -> final files."""
+# Clips are normalized to -16 LUFS. Far below that means a glitch (e.g. a click when chatterbox forces the end
+# of a clip) took the whole peak budget, so the voice itself stayed quiet.
+QUIET_LUFS = -21.0
+
+
+def _too_quiet(path: Path) -> bool:
+    level = audio.loudness(path)
+    return level is not None and level < QUIET_LUFS
+
+
+def synthesize(items: list[tuple[str, Path]], cfg: dict, engine: str | None = None, retries: int = 2) -> list[Path]:
+    """items: [(text, output path without caring about extension)] -> final files.
+    With chatterbox (random sampling), clips that come out too quiet are generated again and the loudest take kept."""
     engine = engine or cfg["tts_engine"]
     if engine not in IMPL:
         raise ValueError(f"unknown TTS engine {engine}; choose from {', '.join(ENGINES)}")
     if not items:
         return []
+    results = _synthesize_once(items, cfg, engine)
+    for _ in range(retries if engine == "chatterbox" else 0):
+        quiet = [i for i, p in enumerate(results) if _too_quiet(p)]
+        if not quiet:
+            break
+        print(f"{len(quiet)} clip(s) too quiet (audio glitch), generating them again...", file=sys.stderr)
+        redo = _synthesize_once([(items[i][0], items[i][1].with_name(items[i][1].stem + "-retry")) for i in quiet],
+                                cfg, engine)
+        for i, new in zip(quiet, redo):
+            if (audio.loudness(new) or -99) > (audio.loudness(results[i]) or -99):
+                new.replace(results[i])
+            else:
+                new.unlink()
+    for p in results:
+        if _too_quiet(p):
+            print(f"warning: {p} is still quiet ({audio.loudness(p):.1f} LUFS, target -16): listen to it", file=sys.stderr)
+    return results
+
+
+def _synthesize_once(items: list[tuple[str, Path]], cfg: dict, engine: str) -> list[Path]:
     with tempfile.TemporaryDirectory(prefix="lunii-tts-") as tmp:
         jobs = [(text, Path(tmp) / f"{i}{RAW_EXT[engine]}") for i, (text, _) in enumerate(items)]
         print(f"Synthesizing {len(jobs)} clip(s) with {engine}...", file=sys.stderr)

@@ -97,6 +97,9 @@ fill <P> [--engine chatterbox|edge|sapi|elevenlabs]
 `fill` creates the missing `cover.mp3` (the pack title), `menu.mp3` ("Choisis une histoire avec la molette.") and each
 `title.mp3`, plus the readings of any `story.txt`. It never overwrites existing files: to redo a file, delete it first.
 - The default engine is in `config`.
+- Every voice clip is loudness-normalized. With chatterbox, a clip that still comes out too quiet (a glitch, often after
+  a "forcing EOS token" warning) is generated again automatically. If `fill` prints `warning: ... is still quiet`, tell
+  the user, delete that file and run `fill` again.
 - If chatterbox is not ready, fall back to `edge` and tell the user.
 - ElevenLabs is paid. Use it only if the user has set `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID`.
 

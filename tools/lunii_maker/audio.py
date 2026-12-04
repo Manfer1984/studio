@@ -148,6 +148,16 @@ def normalize(src: Path, out: Path, trim_start: float = 0, trim_end: float = 0,
     return out
 
 
+def loudness(path: Path) -> float | None:
+    """Integrated loudness in LUFS (EBU R128), or None without ffmpeg."""
+    ff = ffmpeg()
+    if not ff:
+        return None
+    r = run([ff, "-hide_banner", "-nostats", "-i", str(path), "-af", "ebur128=framelog=quiet", "-f", "null", "-"])
+    found = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+    return float(found[-1]) if found else None
+
+
 def fetch(source: str, out: Path, index: int = 0, allow_any_license: bool = False,
           trim_start: float = 0, trim_end: float = 0, loudnorm: bool = False,
           duration: float | None = None) -> Path:
