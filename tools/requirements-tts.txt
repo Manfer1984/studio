@@ -1,0 +1,2 @@
+# Local voice cloning engine, installed in tools/.venv-tts (see setup_tts.ps1). Downloads several GB (torch + model).
+chatterbox-tts

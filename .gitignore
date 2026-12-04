@@ -4,3 +4,10 @@
 *target
 web-ui/javascript/build
 web-ui/javascript/report.*.json
+# lunii_maker (story pack builder): heavy venv, audio, voice samples, outputs
+tools/.venv-tts/
+tools/**/__pycache__/
+stories/
+voice/
+dist/
+*.lunii.png
