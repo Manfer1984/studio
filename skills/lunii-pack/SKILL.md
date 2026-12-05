@@ -124,11 +124,12 @@ Running `build` again keeps the same pack UUID, so STUdio shows it as a new vers
 Symptom: the Lunii, or STUdio, finds no story after the Lunii was used and plugged in again. The STUdio log says
 `NoSuchFileException: D:\.pi`, or `BufferUnderflowException` (an empty `.md`).
 
-Cause, seen four times on firmware 3.1: sometimes, when it's played, the Lunii copies `.md` to a new cluster and writes the
+Cause, seen five times on firmware 3.1: sometimes the Lunii copies `.md` to a new cluster and writes the
 first 512-byte sector of the root folder with only the volume label and that new `.md` (entries 1–2), then zeros. The
 zero means "end of folder", so `.pi`, `.content`, `.cfg` and `.logo` are hidden. The packs themselves are still on the card.
 When the card is plugged in again, Windows creates "System Volume Information" right after `.md`: a sign of the wipe, not
-its cause. The trigger is unknown: it happened after transfers and after repairs, not on every play.
+its cause. The trigger is unknown: it happened after transfers, after repairs, and once with no story played and the
+full unplug routine below, not every time.
 - STUdio only reads `.md`.
 - No file order survives it. Do not experiment with layouts: an attempt with `.md` last made the next wipe erase the
   entries completely.
@@ -137,8 +138,8 @@ Routine for the user:
 - Run `device check D:` each time the Lunii is plugged in, especially after a new pack was played.
 - After each transfer, once `check` is ok, run `device snapshot D:` (admin, read-only). It saves the healthy root folder
   to `C:\lunii-backup\snapshot-<date>.json`.
-- To unplug: eject in Windows, then turn the Lunii off while it is still connected, then unplug. The wipes stopped with
-  this routine. Unplugging while it was on is the likely trigger.
+- To unplug: eject in Windows, then turn the Lunii off while it is still connected, then unplug. This does NOT prevent the
+  wipe (the fifth one happened with it), so the check and the snapshot are what matter.
 
 **Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments. Instead:
 ```

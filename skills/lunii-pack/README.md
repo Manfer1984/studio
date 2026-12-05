@@ -56,11 +56,13 @@ It then builds a `.zip` that STUdio shows in its library.
 
 ## Keeping the Lunii safe
 
-Seen four times with firmware 3.1: after the Lunii was played, it showed no stories once it was plugged back in, although
-they were all still on the card. Sometimes, when it's played, the Lunii copies its `.md` file to a new place on the card,
+Seen five times with firmware 3.1: the Lunii showed no stories once it was plugged back in, although they were all still
+on the card. Sometimes the Lunii copies its `.md` file to a new place on the card,
 then rewrites the start of its main folder with only that `.md`. That hides `.pi`, `.content`, `.cfg` and `.logo`.
-It happened after new transfers and after repairs, but not every time, and the trigger is unknown.
-- It isn't caused by STUdio, which only reads `.md`, by Windows, or by how the Lunii is unplugged.
+It happened after new transfers, after repairs, and once with no story played at all, but not every time. The trigger
+is unknown.
+- It isn't caused by STUdio, which only reads `.md`, or by Windows.
+- Ejecting and turning the Lunii off before unplugging doesn't prevent it: the fifth wipe happened with that routine.
 - Changing the order of the files doesn't prevent it.
 - The stories themselves have never been damaged.
 - Windows then adds its hidden "System Volume Information" folder right after `.md`. That's a sign of the wipe, not its
@@ -87,11 +89,11 @@ Run these from the `tools` folder of the studio repo (`cd C:\studio\tools`), wit
 4. To unplug:
    1. Close STUdio.
    2. Eject the drive in Windows and wait for "Safe to remove hardware".
-   3. **Turn the Lunii off while it is still connected.**
+   3. Turn the Lunii off while it is still connected.
    4. Unplug the cable.
 
-   Since we started turning it off before unplugging, the wipe hasn't come back. Unplugging it while it's on is the
-   likely trigger.
+   This is the cleanest way to unplug it, but it doesn't prevent the wipe on its own. What protects your packs is the
+   check each time you plug it in, and a fresh snapshot after each transfer.
 
 Keep the newest snapshot, the newest card copy, its `.fix.json`, and the copy of `.md` in `C:\lunii-backup`. Older
 card copies (about 8 GB each) can be deleted.
