@@ -189,7 +189,7 @@ def _plan(vol: Fat32, image: Path, out: Path) -> dict:
     # 4. "System Volume Information" before Lunii files: move it to the end of the folder
     names = list_names(bytes(buf))
     svi = next((x for x in names if x["name"] == SVI), None)
-    if svi and any(x["index"] > svi["index"] for x in names):
+    if svi and any(x["index"] > svi["index"] and x["name"] != ".md" for x in names):
         first = block_start(svi["index"])
         block = [bytes(buf[E(i)]) for i in range(first, svi["index"] + 1)]
         # first run of free entries after the last visible one; if it uses the end-of-folder zeros, the entry after
@@ -350,7 +350,8 @@ def check(drive: str, restore_md: Path | None = None, save_md: Path | None = Non
         if missing:
             res["problems"].append(f"{len(missing)} pack(s) of .pi have no folder in .content")
     if SVI in order:
-        after_svi = [n for n in order[order.index(SVI) + 1:] if n in (".md", ".pi", ".content", ".cfg", ".logo")]
+        # .md may follow it on purpose: the "md last" layout puts .md at the end of the first sector
+        after_svi = [n for n in order[order.index(SVI) + 1:] if n in (".pi", ".content", ".cfg", ".logo")]
         if after_svi:
             res["advice"].append(f"'{SVI}' comes before {', '.join(after_svi)}: harmless by itself, but it usually "
                                  "means the Lunii wiped its root folder once. `device plan` moves it to the end")
