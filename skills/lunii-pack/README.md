@@ -54,6 +54,21 @@ It then builds a `.zip` that STUdio shows in its library.
 | Other websites | ✅ Claude finds them with web search; the audio links on a page can be downloaded. |
 | Spotify, Deezer, Audible | ❌ Their audio is copy-protected and can't be extracted. Claude looks for the same podcast's public RSS feed instead. |
 
+### Adverts in podcasts
+
+Some podcast hosts insert an advert (about 30 s) at the start of an episode when it is downloaded. It isn't in every
+download: the same episode can come with or without it, depending on the request. So cutting a fixed amount from
+every episode is wrong, because it cuts the real start of the episodes that came without an advert.
+
+The length given in the podcast feed is the length without the advert. If you hear adverts, ask Claude to remove
+them ("enlève les pubs"). For each episode, Claude then:
+1. downloads it and compares its length with the feed length;
+2. if it is longer, downloads it again and cuts exactly the extra seconds at the start;
+3. repeats until the length matches the feed (within about a second), and reports what was cut, episode by episode.
+
+Then rebuild the pack and listen to the start of an episode that was cut and of one that wasn't. Transfer the new
+version, check the card, and take a new snapshot (see below).
+
 ## Keeping the Lunii safe
 
 Seen five times with firmware 3.1: the Lunii showed no stories once it was plugged back in, although they were all still

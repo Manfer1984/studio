@@ -71,6 +71,13 @@ fetch-audio "<url | archive:ID/file | local path | youtube url | page url>" --pa
 Podcasts often have intro and outro jingles. If the user wants them removed, use `--trim-start` / `--trim-end` (in seconds).
 Use `--normalize` when the sources have different volume levels.
 
+Adverts: some hosts (e.g. audiomeans) insert a ~30 s advert at the start of SOME downloads only, varying per request.
+The feed `duration` is the clean length. If the user reports adverts, never cut a fixed amount. Per episode: run
+`fetch-audio` without trim, measure `story.mp3` with ffprobe, then `fetch-audio` again with
+`--trim-start <trim + (measured - feed duration)>`, and repeat (up to 5 times) until `|measured - feed| < 1.5 s`.
+Do it in one background script over all episodes, report the cut per episode, rebuild, and ask the user to listen to
+one cut and one uncut episode.
+
 ### 3b. Original story (when asked or as a fallback)
 Write a gentle French story for 3 to 7 year-olds:
 - About 400 to 700 words (3 to 5 minutes).
