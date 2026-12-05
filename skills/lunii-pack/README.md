@@ -53,3 +53,38 @@ It then builds a `.zip` that STUdio shows in its library.
 | Original stories | ✅ Written by Claude and read in your voice. |
 | Other websites | ✅ Claude finds them with web search; the audio links on a page can be downloaded. |
 | Spotify, Deezer, Audible | ❌ Their audio is copy-protected and can't be extracted. Claude looks for the same podcast's public RSS feed instead. |
+
+## Keeping the Lunii safe
+
+Seen with firmware 3.1: after a transfer, the Lunii showed no stories once it was plugged back in, although they were all
+still on the card. The Lunii writes to its own main folder (it rewrites `.md` and creates an `uplugged` file). When
+Windows had put its hidden "System Volume Information" folder right after `.md`, those writes erased the entries after it.
+
+To avoid it, run these from the `tools` folder of the studio repo, with the Lunii plugged in (drive D:):
+
+1. **Check the card** before the first transfer: `python -m lunii_maker device check D:`
+   - It needs no admin rights and changes nothing.
+   - It lists what the Lunii sees and says if the card is at risk.
+2. **Keep a copy of `.md`** (the Lunii's identity file, it can't be rebuilt):
+   `python -m lunii_maker device check D: --save-md C:\lunii-backup\lunii.md`
+3. **Protect the card** if `check` warns about "System Volume Information": run the repair below. It moves that folder
+   to the end of the main folder, where the Lunii's writes can't hide anything.
+4. **Always eject** the drive in Windows before unplugging, and close STUdio first.
+
+## If the Lunii shows no stories
+
+Don't format the card and don't run `chkdsk /f`: the stories are almost certainly still there. Close STUdio, then:
+
+1. In a PowerShell window opened with **Run as administrator**, go to the tools folder (`cd C:\studio\tools`) and make
+   a full copy of the card (read-only, about 8 GB):
+   `python -m lunii_maker device image D: C:\lunii-backup\card.img`
+2. In a normal window, plan the repair on the copy and read the result:
+   `python -m lunii_maker device plan C:\lunii-backup\card.img`
+   The "after" list should show `.md`, `.logo`, `.cfg`, `.content` and `.pi`.
+3. As administrator, apply it:
+   `python -m lunii_maker device apply C:\lunii-backup\card.fix.json`
+   It writes nothing if the card changed since the copy was made, and it reads the result back.
+4. If `check` then says `.md` is empty, put your copy back:
+   `python -m lunii_maker device check D: --restore-md C:\lunii-backup\lunii.md`
+
+If anything goes wrong, the copy from step 1 holds the whole card as it was.

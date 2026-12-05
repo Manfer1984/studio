@@ -11,7 +11,7 @@ from pathlib import Path
 
 import requests
 
-from . import audio, config, images, pack, sources, tts
+from . import audio, config, device, images, pack, sources, tts
 from .util import ffmpeg, run
 
 
@@ -159,6 +159,23 @@ def cmd_verify(args, cfg):
         sys.exit(1)
 
 
+def cmd_device(args, cfg):
+    if args.action == "check":
+        res = device.check(args.target, Path(args.restore_md) if args.restore_md else None,
+                           Path(args.save_md) if args.save_md else None)
+    elif args.action == "image":
+        if not args.out:
+            sys.exit(r"give the output file: device image D: C:\lunii-backup\card.img")
+        res = device.image(args.target, Path(args.out))
+    elif args.action == "plan":
+        res = device.plan(Path(args.target), Path(args.out or Path(args.target).with_suffix(".fix.json")))
+    else:
+        res = device.apply(Path(args.target), args.drive)
+    _print(res)
+    if args.action == "check" and not res["ok"]:
+        sys.exit(1)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="lunii_maker", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -259,10 +276,20 @@ def main(argv=None):
     s.add_argument("zip")
     s.set_defaults(fn=cmd_verify)
 
+    s = sub.add_parser("device", help="check, back up and repair the Lunii card (see device.py)",
+                       description=device.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s.add_argument("action", choices=["check", "image", "plan", "apply"])
+    s.add_argument("target", help="drive (check, image), card image (plan) or fix file (apply)")
+    s.add_argument("out", nargs="?", help="image file (image) or fix file (plan)")
+    s.add_argument("--drive", default="D:", help="Lunii drive for apply (default D:)")
+    s.add_argument("--restore-md", help="check: put this backup into an empty .md")
+    s.add_argument("--save-md", help="check: save a copy of .md here")
+    s.set_defaults(fn=cmd_device)
+
     args = p.parse_args(argv)
     try:
         args.fn(args, config.load())
-    except (RuntimeError, ValueError, PermissionError, KeyError, FileNotFoundError,
+    except (RuntimeError, ValueError, PermissionError, KeyError, FileNotFoundError, OSError,
             requests.RequestException, subprocess.CalledProcessError) as e:
         sys.exit(f"error: {e}")
 
