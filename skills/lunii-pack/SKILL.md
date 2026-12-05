@@ -133,24 +133,30 @@ its cause. The trigger is unknown: it happened after transfers and after repairs
 - No file order survives it. Do not experiment with layouts: an attempt with `.md` last made the next wipe erase the
   entries completely.
 
-Routine for the user: run `device check D:` each time the Lunii is plugged in, especially after a new pack was played.
-Keep every image and `.fix.json` in `C:\lunii-backup`.
+Routine for the user:
+- Run `device check D:` each time the Lunii is plugged in, especially after a new pack was played.
+- After each transfer, once `check` is ok, run `device snapshot D:` (admin, read-only). It saves the healthy root folder
+  to `C:\lunii-backup\snapshot-<date>.json`.
+- To unplug: eject in Windows, then turn the Lunii off while it is still connected, then unplug. The wipes stopped with
+  this routine. Unplugging while it was on is the likely trigger.
 
 **Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments. Instead:
 ```
 device check D:                                    # no admin: what is visible, is .md empty, how many packs
+device snapshot D:                                  # ADMIN, read-only: save the healthy root folder (a few KB)
 device image D: C:\lunii-backup\card-<date>.img     # ADMIN, read-only: full copy (about 8 GB, a few minutes)
-device plan C:\lunii-backup\card-<date>.img          # no admin, on the copy only: shows the repaired root folder
+device plan C:\lunii-backup\card-<date>.img [--snapshot <file>]  # no admin, on the copy only: the repaired root folder
 device apply C:\lunii-backup\card-<date>.fix.json    # ADMIN: writes the plan, only if the card still matches the copy
 device check D: --restore-md <backup .md>          # if .md is empty: puts the backup back
 ```
 - `image` and `apply` need a PowerShell window opened with "Run as administrator". Give the user the exact command line to
   paste (full path of python.exe and of the tools folder) and ask them to report what it prints.
 - Show the user the `plan` result ("after" list, notes) before they run `apply`.
-- If the "after" list lacks `.pi`, `.content`, `.cfg` or `.logo`, their entries were erased, not only hidden. Do not
-  apply. Rebuild the sector with a script: take the missing entries (long-name and short entries) from the newest earlier
-  image or `.fix.json` "after" bytes, and check their cluster and size. Write a fix file in the same format (image,
-  offset, boot_sector, before, after) and let `device apply` write it.
+- If the "after" list lacks `.pi`, `.content`, `.cfg` or `.logo`, their entries were erased, not only hidden. Plan again
+  with `--snapshot <newest snapshot>`: it puts the missing entries back if their clusters are still allocated.
+  - Check the notes: `.pi` must have the size the user expects (16 bytes per pack). A snapshot taken before the last
+    transfer has an old `.pi` entry. Its cluster is usually freed and refused, and then the user must transfer again.
+  - Without a usable snapshot, take the entries from an older image or a `.fix.json` "after" field, with a script.
 - The repair also frees a duplicate "System Volume Information" (Windows makes a new one after each wipe) and moves the
   remaining one to the end of the root folder.
 - `.pi` lists the packs on the Lunii (16 bytes each). Compare `"packs"` from `check` with what the user expects; a pack

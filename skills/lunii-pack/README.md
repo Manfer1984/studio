@@ -79,10 +79,22 @@ Run these from the `tools` folder of the studio repo (`cd C:\studio\tools`), wit
    - `"ok": true` means the card is fine.
    - `"packs"` is the number of stories on the Lunii. Compare it with what you expect.
 2. If it says `"ok": false`, don't transfer anything, don't play the Lunii, and follow the repair below.
-3. Before unplugging, close STUdio, then eject the drive in Windows and wait for "Safe to remove hardware".
+3. If it says `"ok": true` and you changed something (a transfer), save a **snapshot** of the healthy folder. It needs
+   a PowerShell window opened with **Run as administrator**, and it reads only:
+   `python -m lunii_maker device snapshot D:`
+   It writes a small file, `C:\lunii-backup\snapshot-<date>.json`, which the repair can use to bring back files whose
+   entries were erased.
+4. To unplug:
+   1. Close STUdio.
+   2. Eject the drive in Windows and wait for "Safe to remove hardware".
+   3. **Turn the Lunii off while it is still connected.**
+   4. Unplug the cable.
 
-Keep everything in `C:\lunii-backup`: the card copies and the `.fix.json` files. A fix file holds the folder entries
-as they were, which may be needed to rebuild the folder after a later wipe.
+   Since we started turning it off before unplugging, the wipe hasn't come back. Unplugging it while it's on is the
+   likely trigger.
+
+Keep the newest snapshot, the newest card copy, its `.fix.json`, and the copy of `.md` in `C:\lunii-backup`. Older
+card copies (about 8 GB each) can be deleted.
 
 If the problem becomes frequent, the Lunii's own app (Luniistore) can restore the device or update its firmware. It may
 remove the packs made with STUdio, which then have to be transferred again from the STUdio library.
@@ -98,8 +110,9 @@ Explorer window on the Lunii, then:
 2. In a normal window, plan the repair on the copy and read the result:
    `python -m lunii_maker device plan C:\lunii-backup\card-<date>.img`
    - The "after" list should show `.md`, `.logo`, `.cfg`, `.content` and `.pi`.
-   - If some of them are missing, the Lunii erased their entries completely. Don't apply. Ask Claude to rebuild them
-     from the previous copy and fix files in `C:\lunii-backup`.
+   - If some of them are missing, the Lunii erased their entries completely. Plan again with your newest snapshot:
+     `python -m lunii_maker device plan C:\lunii-backup\card-<date>.img --snapshot C:\lunii-backup\snapshot-<date>.json`
+     If they are still missing, don't apply, and ask Claude for help.
 3. As administrator, apply it:
    `python -m lunii_maker device apply C:\lunii-backup\card-<date>.fix.json`
    It writes nothing if the card changed since the copy was made, and it reads the result back.

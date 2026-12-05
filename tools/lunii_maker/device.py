@@ -8,6 +8,7 @@ Lunii shows no story, although every file is still on the card. The next time th
 (moving it to the end did not prevent the third wipe). Once the entries are visible again there can be two of them.
 
     device check D:              no admin. Says whether the root folder looks healthy
+    device snapshot D: [file]    admin, read-only. Saves the healthy root folder (a few KB) for `plan --snapshot`
     device image D: card.img     admin, read-only. Full copy of the card: always do this before a repair
     device plan card.img fix.json
                                  no admin. Works on the copy only: builds the repaired root folder, prints the result
@@ -132,12 +133,12 @@ def list_names(buf: bytes) -> list[dict]:
     return out
 
 
-def plan(image: Path, out: Path) -> dict:
+def plan(image: Path, out: Path, snapshot: Path | None = None) -> dict:
     with Fat32(image) as vol:
-        return _plan(vol, image, out)
+        return _plan(vol, image, out, snapshot)
 
 
-def _plan(vol: Fat32, image: Path, out: Path) -> dict:
+def _plan(vol: Fat32, image: Path, out: Path, snapshot: Path | None = None) -> dict:
     base = vol.cluster_offset(vol.root)
     orig = vol.read_at(base, vol.cs)            # first cluster of the root folder (1024 entries with 32 KB clusters)
     buf = bytearray(orig)
@@ -176,6 +177,46 @@ def _plan(vol: Fat32, image: Path, out: Path) -> dict:
             i -= 1
         return i
 
+    def place(block: list[bytes]) -> int | None:
+        """Write a block of entries into the first free run after the last visible entry. If the run uses the
+        end-of-folder zeros, the entry after it must stay a zero, so that old deleted entries do not come back."""
+        free = lambda i: buf[i * ENTRY] in (0x00, 0xE5)
+        visible = list_names(bytes(buf))
+        pos = max((x["index"] for x in visible), default=0) + 1
+        while pos + len(block) < n and not (all(free(pos + k) for k in range(len(block))) and
+                                            (buf[(pos + len(block) - 1) * ENTRY] != 0 or
+                                             buf[(pos + len(block)) * ENTRY] == 0)):
+            pos += 1
+        if pos + len(block) >= n:
+            return None
+        for k, e in enumerate(block):
+            buf[E(pos + k)] = e
+        return pos + len(block) - 1
+
+    # 3a. Lunii files whose entries were erased, not only hidden: take them back from a snapshot of the healthy card
+    if snapshot:
+        snap = json.loads(Path(snapshot).read_text(encoding="utf-8"))
+        if bytes.fromhex(snap["boot_sector"]) != vol.boot:
+            raise ValueError(f"{snapshot} is a snapshot of another card")
+        sroot = bytes.fromhex(snap["root"])
+        have = {x["name"] for x in list_names(bytes(buf))}
+        for x in list_names(sroot):
+            if x["name"] not in LUNII_NAMES.values() or x["name"] in have or x["name"] == ".md":
+                continue
+            s = x["index"]
+            while s > 0 and sroot[(s - 1) * ENTRY + 11] == 0x0F and sroot[(s - 1) * ENTRY] != 0xE5:
+                s -= 1
+            block = [sroot[i * ENTRY:(i + 1) * ENTRY] for i in range(s, x["index"] + 1)]
+            cl = x["cluster"]
+            if (x["dir"] or x["size"]) and not (2 <= cl < len(vol.fat) and vol.fat[cl] & 0x0FFFFFFF):
+                notes.append(f"warning: {x['name']} not restored: its cluster {cl} is free on the card now")
+                continue
+            at = place(block)
+            notes.append(f"{x['name']} restored from the snapshot at entry {at}" if at is not None
+                         else f"warning: no room to restore {x['name']}")
+        if ".md" not in have:
+            notes.append("warning: .md has no entry on the card; the snapshot does not restore it (ask for help)")
+
     # 3. Windows recreates "System Volume Information" in the first free entry after a wipe, so once the hidden
     #    entries are visible again there can be two. Keep the last one, free the others (their few KB of clusters
     #    stay allocated but unused, which is harmless).
@@ -192,21 +233,14 @@ def _plan(vol: Fat32, image: Path, out: Path) -> dict:
     if svi and any(x["index"] > svi["index"] and x["name"] != ".md" for x in names):
         first = block_start(svi["index"])
         block = [bytes(buf[E(i)]) for i in range(first, svi["index"] + 1)]
-        # first run of free entries after the last visible one; if it uses the end-of-folder zeros, the entry after
-        # it must stay a zero, so that old deleted entries further on do not come back
-        free = lambda i: buf[i * ENTRY] in (0x00, 0xE5)
-        pos = max(x["index"] for x in names) + 1
-        while pos + len(block) < n and not (all(free(pos + k) for k in range(len(block))) and
-                                            (buf[(pos + len(block) - 1) * ENTRY] != 0 or
-                                             buf[(pos + len(block)) * ENTRY] == 0)):
-            pos += 1
-        if pos + len(block) < n:
-            for i in range(first, svi["index"] + 1):
-                buf[i * ENTRY] = 0xE5
-            for k, e in enumerate(block):
-                buf[E(pos + k)] = e
-            notes.append(f"'{SVI}' moved from entry {svi['index']} to {pos + len(block) - 1}")
+        saved = bytes(buf)
+        for i in range(first, svi["index"] + 1):
+            buf[i * ENTRY] = 0xE5
+        at = place(block)
+        if at is not None:
+            notes.append(f"'{SVI}' moved from entry {svi['index']} to {at}")
         else:
+            buf[:] = saved
             notes.append(f"warning: no room to move '{SVI}' to the end of the folder")
 
     changed = [i for i in range(len(buf)) if buf[i] != orig[i]]
@@ -283,6 +317,35 @@ def image(drive: str, out: Path) -> dict:
     print(file=sys.stderr)
     Fat32(out)  # sanity check: the copy is a FAT32 volume
     return {"image": str(out), "bytes": done, "seconds": round(time.time() - start)}
+
+
+def snapshot(drive: str, out: Path | None = None) -> dict:
+    """Save the root folder of a healthy card (a few KB). `plan --snapshot` uses it to bring back entries that a
+    wipe erased completely. Take a new one after every transfer, once `check` says ok."""
+    res = check(drive)
+    if not res["ok"]:
+        raise RuntimeError("the card is not healthy (run `device check`): a snapshot must be taken from a good card")
+    k32, h = _volume(drive, write=False)
+    try:
+        boot = _io(k32, h, 0, n=512)
+        bps, spc, rsv, nf = struct.unpack_from("<HBHB", boot, 11)
+        fatsz, root = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+        off = (rsv + nf * fatsz) * bps + (root - 2) * bps * spc
+        data = _io(k32, h, off, n=bps * spc)       # first cluster of the root folder, as plan reads it
+    finally:
+        k32.CloseHandle(h)
+    names = [x["name"] for x in list_names(data)]
+    missing = [v for v in (".md", ".pi", ".content") if v not in names]
+    if missing:
+        raise RuntimeError(f"the root folder read from the card lacks {', '.join(missing)}: no snapshot saved")
+    if out is None:
+        out = Path(r"C:\lunii-backup") / time.strftime("snapshot-%Y-%m-%d-%H%M%S.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    md = Path(drive.rstrip(":\\") + ":\\") / ".md"
+    out.write_text(json.dumps({"drive": drive, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "packs": res.get("packs"),
+                               "names": names, "boot_sector": boot.hex(), "root_offset": off, "root": data.hex(),
+                               "md": md.read_bytes().hex()}, indent=1), encoding="utf-8")
+    return {"snapshot": str(out), "names": names, "packs": res.get("packs")}
 
 
 def apply(fix_file: Path, drive: str) -> dict:

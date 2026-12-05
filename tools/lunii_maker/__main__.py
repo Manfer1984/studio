@@ -167,8 +167,11 @@ def cmd_device(args, cfg):
         if not args.out:
             sys.exit(r"give the output file: device image D: C:\lunii-backup\card.img")
         res = device.image(args.target, Path(args.out))
+    elif args.action == "snapshot":
+        res = device.snapshot(args.target, Path(args.out) if args.out else None)
     elif args.action == "plan":
-        res = device.plan(Path(args.target), Path(args.out or Path(args.target).with_suffix(".fix.json")))
+        res = device.plan(Path(args.target), Path(args.out or Path(args.target).with_suffix(".fix.json")),
+                          Path(args.snapshot) if args.snapshot else None)
     else:
         res = device.apply(Path(args.target), args.drive)
     _print(res)
@@ -278,9 +281,10 @@ def main(argv=None):
 
     s = sub.add_parser("device", help="check, back up and repair the Lunii card (see device.py)",
                        description=device.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    s.add_argument("action", choices=["check", "image", "plan", "apply"])
-    s.add_argument("target", help="drive (check, image), card image (plan) or fix file (apply)")
-    s.add_argument("out", nargs="?", help="image file (image) or fix file (plan)")
+    s.add_argument("action", choices=["check", "snapshot", "image", "plan", "apply"])
+    s.add_argument("target", help="drive (check, snapshot, image), card image (plan) or fix file (apply)")
+    s.add_argument("out", nargs="?", help="snapshot file (snapshot), image file (image) or fix file (plan)")
+    s.add_argument("--snapshot", help="plan: snapshot of the healthy card, to restore entries a wipe erased")
     s.add_argument("--drive", default="D:", help="Lunii drive for apply (default D:)")
     s.add_argument("--restore-md", help="check: put this backup into an empty .md")
     s.add_argument("--save-md", help="check: save a copy of .md here")
