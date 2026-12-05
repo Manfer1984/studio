@@ -220,8 +220,15 @@ def _plan(vol: Fat32, image: Path, out: Path, snapshot: Path | None = None) -> d
     # 3. Windows recreates "System Volume Information" in the first free entry after a wipe, so once the hidden
     #    entries are visible again there can be two. Keep the last one, free the others (their few KB of clusters
     #    stay allocated but unused, which is harmless).
+    #    A wipe can also zero only the long name of an old one, leaving a bare "SYSTEM~1" entry: that is a duplicate
+    #    too, as long as a properly named one remains.
     names = list_names(bytes(buf))
     svis = [x for x in names if x["name"] == SVI]
+    if svis:
+        for orphan in (x for x in names if x["name"].upper() == "SYSTEM~1"):
+            for i in range(block_start(orphan["index"]), orphan["index"] + 1):
+                buf[i * ENTRY] = 0xE5
+            notes.append(f"'SYSTEM~1' at entry {orphan['index']} (an old '{SVI}' that lost its long name) freed")
     for dup in svis[:-1]:
         for i in range(block_start(dup["index"]), dup["index"] + 1):
             buf[i * ENTRY] = 0xE5
