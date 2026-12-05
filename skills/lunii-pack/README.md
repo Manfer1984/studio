@@ -56,37 +56,54 @@ It then builds a `.zip` that STUdio shows in its library.
 
 ## Keeping the Lunii safe
 
-Seen three times with firmware 3.1: after a new pack was transferred and played, the Lunii showed no stories once it was
-plugged back in, although they were all still on the card. When the Lunii rewrites its `.md` file, it erases every entry
-after `.md` in the first block of its main folder, which hides `.pi`, `.content`, `.cfg` and `.logo`. A correct eject
-doesn't prevent it. Windows then adds its hidden "System Volume Information" folder right after `.md`, which is a sign of
-the wipe, not its cause.
+Seen four times with firmware 3.1: after the Lunii was played, it showed no stories once it was plugged back in, although
+they were all still on the card. Sometimes, when it's played, the Lunii copies its `.md` file to a new place on the card,
+then rewrites the start of its main folder with only that `.md`. That hides `.pi`, `.content`, `.cfg` and `.logo`.
+It happened after new transfers and after repairs, but not every time, and the trigger is unknown.
+- It isn't caused by STUdio, which only reads `.md`, by Windows, or by how the Lunii is unplugged.
+- Changing the order of the files doesn't prevent it.
+- The stories themselves have never been damaged.
+- Windows then adds its hidden "System Volume Information" folder right after `.md`. That's a sign of the wipe, not its
+  cause.
 
-Until the cause is fixed, run these from the `tools` folder of the studio repo, with the Lunii plugged in (drive D:):
+### Routine
 
-1. **Check the card** before and after each transfer, and after the first play of a new pack:
-   `python -m lunii_maker device check D:`
+Run these from the `tools` folder of the studio repo (`cd C:\studio\tools`), with the Lunii plugged in (drive D:).
+
+**Once:** keep a copy of `.md`, the Lunii's identity file. It can't be rebuilt.
+`python -m lunii_maker device check D: --save-md C:\lunii-backup\lunii.md`
+
+**Each time you plug the Lunii in**, and especially after it has played a newly transferred pack:
+1. Check the card: `python -m lunii_maker device check D:`
    - It needs no admin rights and changes nothing.
-   - `"ok": true` means the card is fine. `"packs"` is the number of stories on the Lunii.
-2. **Keep a copy of `.md`** (the Lunii's identity file, it can't be rebuilt):
-   `python -m lunii_maker device check D: --save-md C:\lunii-backup\lunii.md`
-3. **Always eject** the drive in Windows before unplugging, and close STUdio first.
-4. If `check` says `"ok": false`, follow the repair below.
+   - `"ok": true` means the card is fine.
+   - `"packs"` is the number of stories on the Lunii. Compare it with what you expect.
+2. If it says `"ok": false`, don't transfer anything, don't play the Lunii, and follow the repair below.
+3. Before unplugging, close STUdio, then eject the drive in Windows and wait for "Safe to remove hardware".
+
+Keep everything in `C:\lunii-backup`: the card copies and the `.fix.json` files. A fix file holds the folder entries
+as they were, which may be needed to rebuild the folder after a later wipe.
+
+If the problem becomes frequent, the Lunii's own app (Luniistore) can restore the device or update its firmware. It may
+remove the packs made with STUdio, which then have to be transferred again from the STUdio library.
 
 ## If the Lunii shows no stories
 
-Don't format the card and don't run `chkdsk /f`: the stories are almost certainly still there. Close STUdio, then:
+Don't format the card and don't run `chkdsk /f`: the stories are almost certainly still there. Close STUdio and any File
+Explorer window on the Lunii, then:
 
 1. In a PowerShell window opened with **Run as administrator**, go to the tools folder (`cd C:\studio\tools`) and make
-   a full copy of the card (read-only, about 8 GB):
-   `python -m lunii_maker device image D: C:\lunii-backup\card.img`
+   a full copy of the card (read-only, about 8 GB). Give each copy a new name, with the date:
+   `python -m lunii_maker device image D: C:\lunii-backup\card-<date>.img`
 2. In a normal window, plan the repair on the copy and read the result:
-   `python -m lunii_maker device plan C:\lunii-backup\card.img`
-   The "after" list should show `.md`, `.logo`, `.cfg`, `.content` and `.pi`.
+   `python -m lunii_maker device plan C:\lunii-backup\card-<date>.img`
+   - The "after" list should show `.md`, `.logo`, `.cfg`, `.content` and `.pi`.
+   - If some of them are missing, the Lunii erased their entries completely. Don't apply. Ask Claude to rebuild them
+     from the previous copy and fix files in `C:\lunii-backup`.
 3. As administrator, apply it:
-   `python -m lunii_maker device apply C:\lunii-backup\card.fix.json`
+   `python -m lunii_maker device apply C:\lunii-backup\card-<date>.fix.json`
    It writes nothing if the card changed since the copy was made, and it reads the result back.
-4. If `check` then says `.md` is empty, put your copy back:
-   `python -m lunii_maker device check D: --restore-md C:\lunii-backup\lunii.md`
+4. Check again: `python -m lunii_maker device check D:` should say `"ok": true`. If it says `.md` is empty, put your copy
+   back: `python -m lunii_maker device check D: --restore-md C:\lunii-backup\lunii.md`
 
 If anything goes wrong, the copy from step 1 holds the whole card as it was.

@@ -124,11 +124,17 @@ Running `build` again keeps the same pack UUID, so STUdio shows it as a new vers
 Symptom: the Lunii, or STUdio, finds no story after the Lunii was used and plugged in again. The STUdio log says
 `NoSuchFileException: D:\.pi`, or `BufferUnderflowException` (an empty `.md`).
 
-Cause, seen three times on firmware 3.1: after a new pack is transferred and played, the Lunii rewrites `.md` and zeroes
-every entry after `.md` in the first 512-byte sector of the root folder. The zero means "end of folder", so `.pi`,
-`.content`, `.cfg` and `.logo` are hidden. The packs themselves are still on the card. When the card is plugged in again,
-Windows creates "System Volume Information" right after `.md`: a sign of the wipe, not its cause. Moving it to the end
-did not prevent the third wipe.
+Cause, seen four times on firmware 3.1: sometimes, when it's played, the Lunii copies `.md` to a new cluster and writes the
+first 512-byte sector of the root folder with only the volume label and that new `.md` (entries 1–2), then zeros. The
+zero means "end of folder", so `.pi`, `.content`, `.cfg` and `.logo` are hidden. The packs themselves are still on the card.
+When the card is plugged in again, Windows creates "System Volume Information" right after `.md`: a sign of the wipe, not
+its cause. The trigger is unknown: it happened after transfers and after repairs, not on every play.
+- STUdio only reads `.md`.
+- No file order survives it. Do not experiment with layouts: an attempt with `.md` last made the next wipe erase the
+  entries completely.
+
+Routine for the user: run `device check D:` each time the Lunii is plugged in, especially after a new pack was played.
+Keep every image and `.fix.json` in `C:\lunii-backup`.
 
 **Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments. Instead:
 ```
@@ -141,6 +147,10 @@ device check D: --restore-md <backup .md>          # if .md is empty: puts the b
 - `image` and `apply` need a PowerShell window opened with "Run as administrator". Give the user the exact command line to
   paste (full path of python.exe and of the tools folder) and ask them to report what it prints.
 - Show the user the `plan` result ("after" list, notes) before they run `apply`.
+- If the "after" list lacks `.pi`, `.content`, `.cfg` or `.logo`, their entries were erased, not only hidden. Do not
+  apply. Rebuild the sector with a script: take the missing entries (long-name and short entries) from the newest earlier
+  image or `.fix.json` "after" bytes, and check their cluster and size. Write a fix file in the same format (image,
+  offset, boot_sector, before, after) and let `device apply` write it.
 - The repair also frees a duplicate "System Volume Information" (Windows makes a new one after each wipe) and moves the
   remaining one to the end of the root folder.
 - `.pi` lists the packs on the Lunii (16 bytes each). Compare `"packs"` from `check` with what the user expects; a pack
