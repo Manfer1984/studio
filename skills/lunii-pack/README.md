@@ -56,20 +56,22 @@ It then builds a `.zip` that STUdio shows in its library.
 
 ## Keeping the Lunii safe
 
-Seen with firmware 3.1: after a transfer, the Lunii showed no stories once it was plugged back in, although they were all
-still on the card. The Lunii writes to its own main folder (it rewrites `.md` and creates an `uplugged` file). When
-Windows had put its hidden "System Volume Information" folder right after `.md`, those writes erased the entries after it.
+Seen three times with firmware 3.1: after a new pack was transferred and played, the Lunii showed no stories once it was
+plugged back in, although they were all still on the card. When the Lunii rewrites its `.md` file, it erases every entry
+after `.md` in the first block of its main folder, which hides `.pi`, `.content`, `.cfg` and `.logo`. A correct eject
+doesn't prevent it. Windows then adds its hidden "System Volume Information" folder right after `.md`, which is a sign of
+the wipe, not its cause.
 
-To avoid it, run these from the `tools` folder of the studio repo, with the Lunii plugged in (drive D:):
+Until the cause is fixed, run these from the `tools` folder of the studio repo, with the Lunii plugged in (drive D:):
 
-1. **Check the card** before the first transfer: `python -m lunii_maker device check D:`
+1. **Check the card** before and after each transfer, and after the first play of a new pack:
+   `python -m lunii_maker device check D:`
    - It needs no admin rights and changes nothing.
-   - It lists what the Lunii sees and says if the card is at risk.
+   - `"ok": true` means the card is fine. `"packs"` is the number of stories on the Lunii.
 2. **Keep a copy of `.md`** (the Lunii's identity file, it can't be rebuilt):
    `python -m lunii_maker device check D: --save-md C:\lunii-backup\lunii.md`
-3. **Protect the card** if `check` warns about "System Volume Information": run the repair below. It moves that folder
-   to the end of the main folder, where the Lunii's writes can't hide anything.
-4. **Always eject** the drive in Windows before unplugging, and close STUdio first.
+3. **Always eject** the drive in Windows before unplugging, and close STUdio first.
+4. If `check` says `"ok": false`, follow the repair below.
 
 ## If the Lunii shows no stories
 

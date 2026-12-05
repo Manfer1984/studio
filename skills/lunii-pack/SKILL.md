@@ -115,8 +115,8 @@ Report to the user:
 - The next step: open STUdio (STUdio.bat), find the pack in the library (left), check it in the editor/preview if they want, then
   plug in the Lunii and drag the pack to the device (right). After the transfer: close STUdio, eject the Lunii's drive in
   Windows and wait for "Safe to remove hardware" before unplugging.
-- Before the first transfer to a Lunii, run `device check D:` (see below). If it warns about "System Volume Information",
-  protect the card first.
+- Before the transfer, and again after the Lunii has played the new pack and is plugged back in, run `device check D:`
+  (see below). It must say `"ok": true`.
 
 Running `build` again keeps the same pack UUID, so STUdio shows it as a new version and not as a duplicate pack.
 
@@ -124,13 +124,15 @@ Running `build` again keeps the same pack UUID, so STUdio shows it as a new vers
 Symptom: the Lunii, or STUdio, finds no story after the Lunii was used and plugged in again. The STUdio log says
 `NoSuchFileException: D:\.pi`, or `BufferUnderflowException` (an empty `.md`).
 
-Cause, seen on firmware 3.1: the Lunii writes to its own root folder (it rewrites `.md` and creates `uplugged`). When Windows
-has put "System Volume Information" right after `.md`, those writes zero the rest of that 512-byte sector. The zero means
-"end of folder", so `.pi`, `.content`, `.cfg` and `.logo` are hidden. The packs themselves are still on the card.
+Cause, seen three times on firmware 3.1: after a new pack is transferred and played, the Lunii rewrites `.md` and zeroes
+every entry after `.md` in the first 512-byte sector of the root folder. The zero means "end of folder", so `.pi`,
+`.content`, `.cfg` and `.logo` are hidden. The packs themselves are still on the card. When the card is plugged in again,
+Windows creates "System Volume Information" right after `.md`: a sign of the wipe, not its cause. Moving it to the end
+did not prevent the third wipe.
 
 **Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments. Instead:
 ```
-device check D:                                    # no admin: what is visible, is .md empty, is the card at risk
+device check D:                                    # no admin: what is visible, is .md empty, how many packs
 device image D: C:\lunii-backup\card-<date>.img     # ADMIN, read-only: full copy (about 8 GB, a few minutes)
 device plan C:\lunii-backup\card-<date>.img          # no admin, on the copy only: shows the repaired root folder
 device apply C:\lunii-backup\card-<date>.fix.json    # ADMIN: writes the plan, only if the card still matches the copy
@@ -139,8 +141,10 @@ device check D: --restore-md <backup .md>          # if .md is empty: puts the b
 - `image` and `apply` need a PowerShell window opened with "Run as administrator". Give the user the exact command line to
   paste (full path of python.exe and of the tools folder) and ask them to report what it prints.
 - Show the user the `plan` result ("after" list, notes) before they run `apply`.
-- The repair also moves "System Volume Information" to the end of the root folder, which protects the card from the next write
-  by the Lunii. Run it once on a healthy card too when `check` says the card is at risk.
+- The repair also frees a duplicate "System Volume Information" (Windows makes a new one after each wipe) and moves the
+  remaining one to the end of the root folder.
+- `.pi` lists the packs on the Lunii (16 bytes each). Compare `"packs"` from `check` with what the user expects; a pack
+  the user removed in STUdio is not a sign of damage.
 - Keep a backup of `.md` (`device check D: --save-md <file>`). It identifies the Lunii and it cannot be rebuilt from the packs.
 - Close STUdio and File Explorer windows on the Lunii before `image` and `apply`.
 

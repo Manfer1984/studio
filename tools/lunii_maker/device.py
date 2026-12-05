@@ -1,18 +1,20 @@
 """Lunii SD card: check, back up and repair the root folder (FAT32).
 
-Known problem (Lunii firmware 3.1 on a 2.x device, seen 2026-12): the Lunii writes to its own root folder (it rewrites
-`.md`, creates an `uplugged` marker). When Windows has put its "System Volume Information" folder right after `.md`, those
-writes leave zeros in the rest of that 512-byte sector. A zero entry means "end of folder", so `.pi` (pack index), `.content`
-(packs), `.cfg` and `.logo` vanish and the Lunii shows no story, although every file is still on the card.
+Known problem (Lunii firmware 3.1 on a 2.x device, seen three times in 2026-12): after a new pack has been transferred and
+the Lunii is played, it rewrites `.md` and leaves zeros in every entry after `.md` in the first 512-byte sector of the root
+folder. A zero entry means "end of folder", so `.pi` (pack index), `.content` (packs), `.cfg` and `.logo` vanish and the
+Lunii shows no story, although every file is still on the card. The next time the card is plugged in, Windows creates
+"System Volume Information" in the first free entry, right after `.md`: that is a result of the wipe, not its cause
+(moving it to the end did not prevent the third wipe). Once the entries are visible again there can be two of them.
 
-    device check D:              no admin. Says whether the root folder looks healthy, or at risk
+    device check D:              no admin. Says whether the root folder looks healthy
     device image D: card.img     admin, read-only. Full copy of the card: always do this before a repair
     device plan card.img fix.json
                                  no admin. Works on the copy only: builds the repaired root folder, prints the result
     device apply fix.json        admin. Writes the planned bytes, only if the card still matches the copy
 
 The repair makes the hidden entries visible again (zeros -> free entries), rebuilds a lost long name (".logo", ...),
-and moves "System Volume Information" to the end of the folder so the next Lunii write cannot hide the Lunii files.
+frees a duplicate "System Volume Information" and moves the remaining one to the end of the folder.
 A `.md` that the Lunii left empty is restored from a backup with `device check D: --restore-md backup.md`.
 """
 import ctypes
@@ -169,13 +171,26 @@ def _plan(vol: Fat32, image: Path, out: Path) -> dict:
             else:
                 notes.append(f"warning: {sn} has no long name and no free entry before it")
 
-    # 3. "System Volume Information" before Lunii files: move it to the end of the folder
+    def block_start(i: int) -> int:             # first long-name entry of the short entry at index i
+        while i > 0 and buf[(i - 1) * ENTRY + 11] == 0x0F and buf[(i - 1) * ENTRY] != 0xE5:
+            i -= 1
+        return i
+
+    # 3. Windows recreates "System Volume Information" in the first free entry after a wipe, so once the hidden
+    #    entries are visible again there can be two. Keep the last one, free the others (their few KB of clusters
+    #    stay allocated but unused, which is harmless).
+    names = list_names(bytes(buf))
+    svis = [x for x in names if x["name"] == SVI]
+    for dup in svis[:-1]:
+        for i in range(block_start(dup["index"]), dup["index"] + 1):
+            buf[i * ENTRY] = 0xE5
+        notes.append(f"duplicate '{SVI}' at entry {dup['index']} freed (the one at entry {svis[-1]['index']} is kept)")
+
+    # 4. "System Volume Information" before Lunii files: move it to the end of the folder
     names = list_names(bytes(buf))
     svi = next((x for x in names if x["name"] == SVI), None)
     if svi and any(x["index"] > svi["index"] for x in names):
-        first = svi["index"]
-        while first > 0 and buf[(first - 1) * ENTRY + 11] == 0x0F and buf[(first - 1) * ENTRY] != 0xE5:
-            first -= 1
+        first = block_start(svi["index"])
         block = [bytes(buf[E(i)]) for i in range(first, svi["index"] + 1)]
         # first run of free entries after the last visible one; if it uses the end-of-folder zeros, the entry after
         # it must stay a zero, so that old deleted entries further on do not come back
@@ -337,7 +352,7 @@ def check(drive: str, restore_md: Path | None = None, save_md: Path | None = Non
     if SVI in order:
         after_svi = [n for n in order[order.index(SVI) + 1:] if n in (".md", ".pi", ".content", ".cfg", ".logo")]
         if after_svi:
-            res["problems"].append(f"'{SVI}' comes before {', '.join(after_svi)}: the next time the Lunii writes "
-                                   "its root folder these can vanish. `device plan` moves it to the end")
+            res["advice"].append(f"'{SVI}' comes before {', '.join(after_svi)}: harmless by itself, but it usually "
+                                 "means the Lunii wiped its root folder once. `device plan` moves it to the end")
     res["ok"] = not res["problems"]
     return res
