@@ -242,7 +242,7 @@ def cmd_device(args, cfg):
     elif args.action == "image":
         if not args.out:
             sys.exit(r"give the output file: device image D: C:\lunii-backup\card.img")
-        res = device.image(args.target, Path(args.out))
+        res = device.image(args.target, Path(args.out), args.partial)
     elif args.action == "snapshot":
         res = device.snapshot(args.target, Path(args.out) if args.out else None)
     elif args.action == "plan":
@@ -398,6 +398,8 @@ def main(argv=None):
     s.add_argument("target", help="drive (check, snapshot, image), card image (plan) or fix file (apply)")
     s.add_argument("out", nargs="?", help="snapshot file (snapshot), image file (image) or fix file (plan)")
     s.add_argument("--snapshot", help="plan: snapshot of the healthy card, to restore entries a wipe erased")
+    s.add_argument("--partial", action="store_true",
+                   help="image: copy only what plan/apply need (a few MB, seconds) instead of the whole card")
     s.add_argument("--drive", default="D:", help="Lunii drive for apply (default D:)")
     s.add_argument("--restore-md", help="check: put this backup into an empty .md")
     s.add_argument("--save-md", help="check: save a copy of .md here")

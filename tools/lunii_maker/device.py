@@ -9,9 +9,11 @@ Lunii shows no story, although every file is still on the card. The next time th
 
     device check D:              no admin. Says whether the root folder looks healthy
     device snapshot D: [file]    admin, read-only. Saves the healthy root folder (a few KB) for `plan --snapshot`
-    device image D: card.img     admin, read-only. Full copy of the card: always do this before a repair
+    device image D: card.img --partial
+                                 admin, read-only. Copy of only what plan/apply need (a few MB, seconds): do this first
+    device image D: card.img     admin, read-only. Full copy of the whole card (8 GB, minutes): optional extra backup
     device plan card.img fix.json
-                                 no admin. Works on the copy only: builds the repaired root folder, prints the result
+                                 no admin. Works on the copy only (full or partial): builds the repaired root folder, prints the result
     device apply fix.json        admin. Writes the planned bytes, only if the card still matches the copy
 
 The repair makes the hidden entries visible again (zeros -> free entries), rebuilds a lost long name (".logo", ...),
@@ -19,6 +21,7 @@ frees a duplicate "System Volume Information" and moves the remaining one to the
 A `.md` that the Lunii left empty is restored from a backup with `device check D: --restore-md backup.md`.
 """
 import ctypes
+import hashlib
 import json
 import os
 import struct
@@ -34,9 +37,72 @@ ENTRY = 32
 
 
 # ------------------------------------------------------------------ FAT32 (read-only, image or any file)
+PARTIAL_MAGIC = b"LUNIIPART\x01"
+
+
+class PartialCopyError(ValueError):
+    """A read touched bytes that the partial copy does not hold."""
+
+
+class _RawFile:
+    def __init__(self, f):
+        self.f = f
+
+    def read_at(self, off: int, n: int) -> bytes:
+        self.f.seek(off)
+        return self.f.read(n)
+
+    def close(self):
+        self.f.close()
+
+
+class PartialCopy:
+    """Container written by `device image --partial`: the device size, then regions (offset, length, data).
+    Layout: MAGIC, region data one after the other, JSON index, trailer <QQ> (index position, index length).
+    A read inside the stored regions returns the bytes; any other read raises PartialCopyError (never zeros)."""
+
+    def __init__(self, f):
+        self.f = f
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(size - 16)
+        pos, ln = struct.unpack("<QQ", f.read(16))
+        f.seek(pos)
+        index = json.loads(f.read(ln))
+        self.device_size = index["device_size"]
+        self.source = index.get("source", "")
+        self.regions = [(r["offset"], r["length"], r["pos"], r.get("why", "")) for r in index["regions"]]
+
+    def read_at(self, off: int, n: int) -> bytes:
+        for o, ln, pos, _ in self.regions:          # regions are sorted and merged: no two are contiguous
+            if o <= off and off + n <= o + ln:
+                self.f.seek(pos + off - o)
+                return self.f.read(n)
+        raise PartialCopyError(
+            f"bytes {off}..{off + n - 1} are not in the partial copy (it holds "
+            f"{', '.join(f'{o}..{o + ln - 1} {why}' for o, ln, _, why in self.regions)}). "
+            "Make a full image with `device image D: <file>` (without --partial) and plan on that")
+
+    def close(self):
+        self.f.close()
+
+
+def open_source(path: Path):
+    f = open(path, "rb")
+    if f.read(len(PARTIAL_MAGIC)) == PARTIAL_MAGIC:
+        return PartialCopy(f)
+    return _RawFile(f)
+
+
+def is_partial(path: Path) -> bool:
+    with open(path, "rb") as f:
+        return f.read(len(PARTIAL_MAGIC)) == PARTIAL_MAGIC
+
+
 class Fat32:
     def __init__(self, path: Path):
-        self.f = open(path, "rb")
+        self.src = open_source(path)
+        self.f = self.src
         self.boot = self.read_at(0, 512)
         b = self.boot
         if b[510:512] != b"\x55\xaa" or b[82:87] != b"FAT32":
@@ -49,7 +115,7 @@ class Fat32:
         self.fat = struct.unpack(f"<{len(raw) // 4}I", raw)
 
     def close(self):
-        self.f.close()
+        self.src.close()
 
     def __enter__(self):
         return self
@@ -58,8 +124,7 @@ class Fat32:
         self.close()
 
     def read_at(self, off: int, n: int) -> bytes:
-        self.f.seek(off)
-        return self.f.read(n)
+        return self.src.read_at(off, n)
 
     def cluster_offset(self, c: int) -> int:
         return self.data0 + (c - 2) * self.cs
@@ -70,6 +135,15 @@ class Fat32:
             out.append(c)
             seen.add(c)
             c = self.fat[c] & 0x0FFFFFFF
+        return out
+
+    def guards(self) -> list[tuple[str, int, int]]:
+        """Regions that plan reads and apply must find unchanged on the card: (name, offset, length)."""
+        fat = self.res * self.bps
+        out = [("reserved sectors", 0, fat), ("FAT1", fat, self.fatsz * self.bps)]
+        if self.nf > 1:
+            out.append(("FAT2", fat + self.fatsz * self.bps, self.fatsz * self.bps))
+        out += [(f"root cluster {c}", self.cluster_offset(c), self.cs) for c in self.chain(self.root)]
         return out
 
 
@@ -264,6 +338,8 @@ def _plan(vol: Fat32, image: Path, out: Path, snapshot: Path | None = None) -> d
         out.write_text(json.dumps({
             "image": str(image), "offset": base + lo,
             "boot_sector": vol.boot.hex(),
+            "guards": [{"name": n, "offset": o, "length": ln, "sha256": hashlib.sha256(vol.read_at(o, ln)).hexdigest()}
+                       for n, o, ln in vol.guards()],
             "before": orig[lo:hi].hex(), "after": bytes(buf[lo:hi]).hex()}, indent=1), encoding="utf-8")
         result["fix_file"] = str(out)
     else:
@@ -304,12 +380,16 @@ def _io(k32, h, pos: int, data: bytes | None = None, n: int = 0) -> bytes:
     return b""
 
 
-def image(drive: str, out: Path) -> dict:
-    """Read-only copy of the whole volume."""
+def image(drive: str, out: Path, partial: bool = False) -> dict:
+    """Read-only copy of the whole volume, or (partial) of the regions plan and apply need."""
     k32, h = _volume(drive, write=False)
     out.parent.mkdir(parents=True, exist_ok=True)
     done, start, chunk = 0, time.time(), 4 * 1024 * 1024
     try:
+        if partial:
+            res = build_partial(lambda off, n: _io(k32, h, off, n=n), out, source=drive)
+            res["seconds"] = round(time.time() - start, 1)
+            return res
         with open(out, "wb") as dst:
             while True:
                 try:
@@ -322,8 +402,84 @@ def image(drive: str, out: Path) -> dict:
     finally:
         k32.CloseHandle(h)
     print(file=sys.stderr)
-    Fat32(out)  # sanity check: the copy is a FAT32 volume
+    Fat32(out).close()  # sanity check: the copy is a FAT32 volume
     return {"image": str(out), "bytes": done, "seconds": round(time.time() - start)}
+
+
+def _read_big(read, off: int, n: int, chunk: int = 4 * 2**20) -> bytes:
+    return b"".join(read(off + i, min(chunk, n - i)) for i in range(0, n, chunk))
+
+
+def build_partial(read, out: Path, source: str = "") -> dict:
+    """Write a partial copy. `read(offset, length)` returns exactly `length` bytes of the volume (a raw device needs
+    sector-aligned reads: every region here is). Regions: reserved sectors (boot sector, FSInfo, backup boot), both FATs,
+    every cluster of the root folder, and the clusters of the small files `.md` / `.pi` and of the `.content` folder
+    listing, which are read from the root folder as plan does."""
+    boot = read(0, 512)
+    if boot[510:512] != b"\x55\xaa" or boot[82:87] != b"FAT32":
+        raise ValueError(f"{source} is not a FAT32 volume")
+    bps, spc, res, nf = struct.unpack_from("<HBHB", boot, 11)
+    fatsz, root = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+    total = struct.unpack_from("<I", boot, 32)[0] * bps
+    cs, data0 = bps * spc, (res + nf * fatsz) * bps
+    wanted: list[tuple[int, int, str]] = [(0, res * bps, "reserved sectors")]
+    for k in range(nf):
+        wanted.append(((res + k * fatsz) * bps, fatsz * bps, f"FAT{k + 1}"))
+    fat = struct.unpack(f"<{fatsz * bps // 4}I", _read_big(read, res * bps, fatsz * bps))
+
+    def chain(c, limit=4096):
+        out_, seen = [], set()
+        while 2 <= c < 0x0FFFFFF8 and c not in seen and c < len(fat) and len(out_) < limit:
+            out_.append(c)
+            seen.add(c)
+            c = fat[c] & 0x0FFFFFFF
+        return out_
+
+    rootbuf = b""
+    for c in chain(root):
+        wanted.append((data0 + (c - 2) * cs, cs, "root folder"))
+        rootbuf += read(data0 + (c - 2) * cs, cs)
+    for x in list_names(rootbuf):
+        if x["name"] in (".md", ".pi", ".content"):
+            n = max(1, -(-x["size"] // cs)) if not x["dir"] else 64
+            for c in chain(x["cluster"], n)[:n]:
+                wanted.append((data0 + (c - 2) * cs, cs, f"{x['name']}"))
+    wanted.sort()
+    merged: list[list] = []
+    for o, ln, why in wanted:
+        if merged and o <= merged[-1][0] + merged[-1][1]:
+            end = max(merged[-1][0] + merged[-1][1], o + ln)
+            merged[-1][1] = end - merged[-1][0]
+            if why not in merged[-1][2].split(" + "):
+                merged[-1][2] += " + " + why
+        else:
+            merged.append([o, ln, why])
+    regions, pos = [], len(PARTIAL_MAGIC)
+    with open(out, "wb") as dst:
+        dst.write(PARTIAL_MAGIC)
+        for o, ln, why in merged:
+            dst.write(_read_big(read, o, ln))
+            regions.append({"offset": o, "length": ln, "pos": pos, "why": why})
+            pos += ln
+        index = json.dumps({"version": 1, "device_size": total, "source": source, "regions": regions}).encode()
+        dst.write(index)
+        dst.write(struct.pack("<QQ", pos, len(index)))
+    with Fat32(out) as vol:                      # sanity check: plan can read it
+        vol.read_at(vol.cluster_offset(vol.root), vol.cs)
+    return {"image": str(out), "partial": True, "device_bytes": total, "bytes": pos + len(index) + 16,
+            "regions": [(r["offset"], r["length"], r["why"]) for r in regions]}
+
+
+def partial_from_image(img: Path, out: Path) -> dict:
+    """Same code path as the device, reading a full image file instead."""
+    with open(img, "rb") as f:
+        def read(off, n):
+            f.seek(off)
+            b = f.read(n)
+            if len(b) != n:
+                raise OSError("short read")
+            return b
+        return build_partial(read, out, source=str(img))
 
 
 def snapshot(drive: str, out: Path | None = None) -> dict:
@@ -370,6 +526,11 @@ def apply(fix_file: Path, drive: str) -> dict:
         elif current != before:
             raise RuntimeError("the card changed since the copy was made: make a new copy and plan again. "
                                "Nothing written")
+        elif bad := [g["name"] for g in fix.get("guards", [])
+                     if hashlib.sha256(_read_big(lambda o, n: _io(k32, h, o, n=n), g["offset"], g["length"])
+                                       ).hexdigest() != g["sha256"]]:
+            raise RuntimeError(f"the card changed since the copy was made ({', '.join(bad)} differ): make a new copy "
+                               "and plan again. Nothing written")
         else:
             _io(k32, h, fix["offset"], data=after)
             k32.FlushFileBuffers(h)

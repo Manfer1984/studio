@@ -24,7 +24,7 @@ def _finish(raw: Path, out: Path, cfg: dict | None = None) -> Path:
     """Normalize the engine output to mono 44.1k mp3 when ffmpeg is there, else keep the raw format.
     Loudness is normalized too: cloned voices follow the reference recording, which is often quiet."""
     if ffmpeg():
-        return audio.normalize(raw, out.with_suffix(".mp3"), loudnorm=True, cfg=cfg)
+        return audio.normalize(raw, out.with_suffix(".mp3"), loudnorm=True, cfg=cfg, clean_voice=True)
     target = out.with_suffix(raw.suffix)
     raw.replace(target)
     return target

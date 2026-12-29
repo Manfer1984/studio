@@ -186,13 +186,20 @@ Routine for the user:
 ```
 device check D:                                    # no admin: what is visible, is .md empty, how many packs
 device snapshot D:                                  # ADMIN, read-only: save the healthy root folder (a few KB)
-device image D: C:\lunii-backup\card-<date>.img     # ADMIN, read-only: full copy (about 8 GB, a few minutes)
-device plan C:\lunii-backup\card-<date>.img [--snapshot <file>]  # no admin, on the copy only: the repaired root folder
+device image D: C:\lunii-backup\card-<date>.part --partial   # ADMIN, read-only: partial copy (about 4 MB, seconds)
+device plan C:\lunii-backup\card-<date>.part [--snapshot <file>]  # no admin, on the copy only: the repaired root folder
+device image D: C:\lunii-backup\card-<date>.img   # ADMIN, read-only, OPTIONAL: full copy (about 8 GB, minutes), extra backup
 device apply C:\lunii-backup\card-<date>.fix.json    # ADMIN: writes the plan, only if the card still matches the copy
 device check D: --restore-md <backup .md>          # if .md is empty: puts the backup back
 ```
 - `image` and `apply` need a PowerShell window opened with "Run as administrator". Give the user the exact command line to
   paste (full path of python.exe and of the tools folder) and ask them to report what it prints.
+- The partial copy (`--partial`) is the default first step: it holds the reserved sectors (boot sector, FSInfo, backup
+  boot), both FATs, the root folder clusters and the clusters of `.md`, `.pi` and `.content`, which is all that `plan` and
+  `apply` read. `plan` and `apply` accept it like a full image; a read outside the stored regions raises an error, never
+  zeros. `plan` records a checksum of the reserved sectors, both FATs and the root folder in the fix file, and `apply`
+  refuses to write if any of them changed on the card since the copy. A full image is only an optional extra backup
+  (the packs are not at risk by this repair, which writes a few bytes of the root folder).
 - Show the user the `plan` result ("after" list, notes) before they run `apply`.
 - If the "after" list lacks `.pi`, `.content`, `.cfg` or `.logo`, their entries were erased, not only hidden. Plan again
   with `--snapshot <newest snapshot>`: it puts the missing entries back if their clusters are still allocated.

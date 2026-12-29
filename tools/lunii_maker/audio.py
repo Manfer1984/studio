@@ -200,6 +200,107 @@ def analyze(path: Path, cache_file: Path | None = None) -> dict | None:
     return result
 
 
+# --- breath / noise around synthetic speech -------------------------------------------------------------------
+ENV_FRAME = 0.01          # envelope resolution (s)
+ACTIVE_BELOW_REF = 30.0   # a frame is "active" when within this many dB of the clip's speech level (95th percentile)
+WORD_GAP = 0.12           # gaps shorter than this stay inside one segment (between words)
+NOISE_GAP = 0.20          # a segment this far (s) from the speech before/after it may be a breath ...
+NOISE_BELOW_REF = 12.0    # ... when its peak is at least this many dB under the speech level
+NOISE_MEAN_BELOW_REF = 16.0   # ... or when its mean level is at least this many dB under it
+TRIM_KEEP = 0.10          # seconds kept after the last (before the first) real segment
+TRIM_FADE = 0.05          # fade out/in inside that margin
+
+
+def speech_profile(path: Path, rate: int = 16000) -> dict | None:
+    """Level envelope of a voice clip: speech level (dB), active segments [(start, end, peak_dB, mean_dB)] in seconds.
+    Needs ffmpeg. Pure python (10 ms RMS frames), clips are a few seconds long."""
+    import array
+    ff = ffmpeg()
+    if not ff:
+        return None
+    r = subprocess.run([ff, "-v", "error", "-i", str(path), "-vn", "-f", "s16le", "-ac", "1", "-ar", str(rate), "-"],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg could not decode {path}: {r.stderr.decode(errors='replace')[-300:]}")
+    a = array.array("h")
+    a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+    n = int(rate * ENV_FRAME)
+    env = [10 * math.log10(sum(x * x for x in a[i:i + n]) / n / 1073741824 + 1e-12)
+           for i in range(0, len(a) - n + 1, n)]
+    if not env:
+        return {"duration": 0.0, "ref": -99.0, "segments": []}
+    ref = sorted(env)[int(len(env) * 0.95)]
+    act = [i for i, v in enumerate(env) if v > ref - ACTIVE_BELOW_REF]
+    runs: list[list[int]] = []
+    for i in act:
+        if runs and i - runs[-1][1] <= WORD_GAP / ENV_FRAME:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    segs = []
+    for x, y in runs:
+        part = env[x:y + 1]
+        mean = 10 * math.log10(sum(10 ** (v / 10) for v in part) / len(part))
+        segs.append((x * ENV_FRAME, (y + 1) * ENV_FRAME, max(part), mean))
+    return {"duration": len(env) * ENV_FRAME, "ref": ref, "segments": segs, "env": env}
+
+
+def _quiet(seg, ref: float) -> bool:
+    return seg[2] < ref - NOISE_BELOW_REF or seg[3] < ref - NOISE_MEAN_BELOW_REF
+
+
+def speech_span(profile: dict) -> tuple[float, float, list] | None:
+    """(start, end, dropped) of the real speech. Segments are "solid" when close to the speech level. Quiet segments
+    after the last solid one (or before the first) are breath/noise when a gap of NOISE_GAP separates the first of
+    them from the solid speech; a soft word ending without that gap is kept. Chains of quiet bursts go together."""
+    segs = list(profile["segments"])
+    if not segs:
+        return None
+    ref = profile["ref"]
+    solid = [i for i, g in enumerate(segs) if not _quiet(g, ref)]
+    if not solid:
+        return segs[0][0], segs[-1][1], []
+    first, last = solid[0], solid[-1]
+    dropped = []
+    if last + 1 < len(segs) and segs[last + 1][0] - segs[last][1] >= NOISE_GAP:
+        dropped += segs[last + 1:]
+        segs = segs[:last + 1]
+    if first > 0 and segs[first][0] - segs[first - 1][1] >= NOISE_GAP:
+        dropped += segs[:first]
+        segs = segs[first:]
+    return segs[0][0], segs[-1][1], dropped
+
+
+def clean_speech(src: Path, out: Path) -> dict:
+    """Cut breath/noise after the last (and before the first) real speech segment of a WAV, with a short fade.
+    Copies the input when nothing needs cutting. Returns {"trimmed_end": s, "trimmed_start": s}."""
+    ff = ffmpeg()
+    prof = speech_profile(src) if ff else None
+    span = speech_span(prof) if prof else None
+    res = {"trimmed_start": 0.0, "trimmed_end": 0.0}
+    if not span:
+        if src != out:
+            shutil.copyfile(src, out)
+        return res
+    start, end, _ = span
+    t0 = max(start - TRIM_KEEP, 0.0) if start - TRIM_KEEP > 0.2 else 0.0
+    t1 = min(end + TRIM_KEEP, prof["duration"])
+    res["trimmed_start"] = t0
+    res["trimmed_end"] = max(prof["duration"] - t1, 0.0)
+    if res["trimmed_end"] < 0.03 and t0 == 0.0:
+        if src != out:
+            shutil.copyfile(src, out)
+        res["trimmed_end"] = 0.0
+        return res
+    flt = []
+    if t0 > 0:
+        flt.append(f"afade=t=in:st={t0:.3f}:d={TRIM_FADE}")
+    flt.append(f"afade=t=out:st={max(t1 - TRIM_FADE, 0):.3f}:d={TRIM_FADE}")
+    run([ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-af", ",".join(flt),
+         "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", str(out)])
+    return res
+
+
 def _loudnorm_pass1(ff: str, wav: Path, target: float, tp: float) -> dict | None:
     r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(wav), "-af",
                         f"loudnorm=I={target}:TP={tp}:LRA=11:print_format=json", "-f", "null", "-"],
@@ -220,7 +321,8 @@ def _loudnorm_pass1(ff: str, wav: Path, target: float, tp: float) -> dict | None
 
 
 def normalize(src: Path, out: Path, trim_start: float = 0, trim_end: float = 0,
-              loudnorm: bool = True, duration: float | None = None, cfg: dict | None = None) -> Path:
+              loudnorm: bool = True, duration: float | None = None, cfg: dict | None = None,
+              clean_voice: bool = False) -> Path:
     """Re-encode to mono 44.1 kHz MP3 without tags (what STUdio's fs writer expects).
 
     With ffmpeg: decode (with trims) to a WAV, two-pass loudnorm to cfg loudness_target / true_peak, then encode
@@ -259,6 +361,10 @@ def normalize(src: Path, out: Path, trim_start: float = 0, trim_end: float = 0,
         if keep:
             cmd += ["-t", f"{keep:.3f}"]
         run(cmd + [str(raw)])
+        if clean_voice:  # synthetic voice: cut breath/noise left after the last word (before the first)
+            cleaned = tmp / "clean.wav"
+            clean_speech(raw, cleaned)
+            raw = cleaned
         # (b) two-pass loudnorm
         loud = raw
         stats = _loudnorm_pass1(ff, raw, target_i, tp) if loudnorm else None
