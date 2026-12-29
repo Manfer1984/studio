@@ -1,8 +1,8 @@
 """Lunii SD card: check, back up and repair the root folder (FAT32).
 
-Known problem (Lunii firmware 3.1 on a 2.x device, seen three times in 2026-12): after a new pack has been transferred and
-the Lunii is played, it rewrites `.md` and leaves zeros in every entry after `.md` in the first 512-byte sector of the root
-folder. A zero entry means "end of folder", so `.pi` (pack index), `.content` (packs), `.cfg` and `.logo` vanish and the
+Known problem (Lunii firmware 3.1, seen seven times in 2026-12): sometimes, usually after new packs were transferred and
+played, the Lunii rewrites `.md` (same content, new cluster) and rewrites the first 512-byte sector of the root folder with
+only the volume label and `.md`, then zeros. A zero entry means "end of folder", so `.pi` (pack index), `.content` (packs), `.cfg` and `.logo` vanish and the
 Lunii shows no story, although every file is still on the card. The next time the card is plugged in, Windows creates
 "System Volume Information" in the first free entry, right after `.md`: that is a result of the wipe, not its cause
 (moving it to the end did not prevent the third wipe). Once the entries are visible again there can be two of them.
