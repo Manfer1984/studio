@@ -1,12 +1,15 @@
 """Download audio from various places and normalize it for the Lunii (mono 44.1 kHz MP3)."""
+import json
+import math
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-from .util import AUDIO_EXTS, ffmpeg, http, run
+from .util import AUDIO_EXTS, ffmpeg, http, run, sha1_file
 
 AUDIO_LINK_RE = re.compile(r"""(?:href|src|data-src|data-url)\s*=\s*["']([^"']+?\.(?:mp3|ogg|oga|m4a|wav)(?:\?[^"']*)?)["']""", re.I)
 
@@ -113,9 +116,116 @@ def resolve(source: str, dest_dir: Path, index: int = 0, allow_any_license: bool
     return _download(links[index], dest_dir)
 
 
+def _cfg(cfg: dict | None) -> dict:
+    if cfg is None:
+        from . import config
+        return config.load()
+    return cfg
+
+
+def _hms(text: str) -> float:
+    h, m, sec = text.split(":")
+    return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
+def probe_duration(path: Path) -> float | None:
+    """Duration in seconds from the container header (needs ffmpeg)."""
+    ff = ffmpeg()
+    if not ff:
+        return None
+    r = subprocess.run([ff, "-hide_banner", "-i", str(path)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    m = re.search(r"Duration:\s*(\d+:\d+:[\d.]+)", r.stderr)
+    return _hms(m.group(1)) if m else None
+
+
+def _parse_analysis(stderr: str) -> dict:
+    times = re.findall(r"time=(\d+:\d+:[\d.]+)", stderr)
+    duration = _hms(times[-1]) if times else None
+    if duration is None:
+        m = re.search(r"Duration:\s*(\d+:\d+:[\d.]+)", stderr)
+        duration = _hms(m.group(1)) if m else 0.0
+    starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[\d.]+)", stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*(-?[\d.]+)", stderr)]
+    lead = tail = 0.0
+    if starts and starts[0] <= 0.02:
+        lead = ends[0] if ends else duration
+    if starts:
+        last_start = starts[-1]
+        unmatched = len(ends) < len(starts)
+        if unmatched or ends[-1] >= duration - 0.05:
+            tail = max(0.0, duration - max(last_start, 0.0))
+    summary = stderr[stderr.rfind("Integrated loudness"):] if "Integrated loudness" in stderr else stderr
+
+    def num(pattern):
+        m = re.search(pattern, summary)
+        return float(m.group(1)) if m else None
+    sr = re.search(r"Audio:[^\n]*?,\s*(\d+) Hz", stderr)
+    return {
+        "duration": round(duration, 3),
+        "lufs": num(r"I:\s+(-?[\d.]+|-?inf) LUFS"),
+        "true_peak": num(r"True peak:\s*Peak:\s+(-?[\d.]+|-?inf) dBFS"),
+        "sample_peak": num(r"Sample peak:\s*Peak:\s+(-?[\d.]+|-?inf) dBFS"),
+        "lead_silence": round(lead, 3),
+        "tail_silence": round(tail, 3),
+        "sample_rate": int(sr.group(1)) if sr else None,
+    }
+
+
+def analyze(path: Path, cache_file: Path | None = None) -> dict | None:
+    """One ffmpeg pass: duration, integrated loudness (LUFS), true/sample peak (dBFS), silence at the start and
+    end (seconds, below -50 dB), sample rate. None without ffmpeg. Cached by file sha1 in cache_file if given."""
+    ff = ffmpeg()
+    if not ff:
+        return None
+    key = None
+    cache = {}
+    if cache_file is not None:
+        key = sha1_file(path)
+        try:
+            cache = json.loads(Path(cache_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+        if key in cache:
+            return cache[key]
+    r = subprocess.run([ff, "-hide_banner", "-i", str(path), "-vn", "-af",
+                        "silencedetect=n=-50dB:d=0.1,ebur128=peak=true+sample:framelog=quiet", "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg could not analyze {path}: {r.stderr.strip()[-300:]}")
+    result = _parse_analysis(r.stderr)
+    if cache_file is not None:
+        cache[key] = result
+        Path(cache_file).write_text(json.dumps(cache, indent=1), encoding="utf-8")
+    return result
+
+
+def _loudnorm_pass1(ff: str, wav: Path, target: float, tp: float) -> dict | None:
+    r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(wav), "-af",
+                        f"loudnorm=I={target}:TP={tp}:LRA=11:print_format=json", "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg loudnorm failed: {r.stderr.strip()[-300:]}")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr, re.S)
+    if not m:
+        return None
+    data = json.loads(m.group(0))
+    try:
+        vals = {k: float(data[k]) for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")}
+    except (KeyError, ValueError):
+        return None
+    if any(v in (float("inf"), float("-inf")) or v != v for v in vals.values()):
+        return None  # silent input: nothing to measure
+    return vals
+
+
 def normalize(src: Path, out: Path, trim_start: float = 0, trim_end: float = 0,
-              loudnorm: bool = False, duration: float | None = None) -> Path:
-    """Re-encode to mono 44.1 kHz MP3 without tags (what STUdio's fs writer expects)."""
+              loudnorm: bool = True, duration: float | None = None, cfg: dict | None = None) -> Path:
+    """Re-encode to mono 44.1 kHz MP3 without tags (what STUdio's fs writer expects).
+
+    With ffmpeg: decode (with trims) to a WAV, two-pass loudnorm to cfg loudness_target / true_peak, then encode
+    adding silence only where the start (lead_silence) or end (tail_silence) is shorter than required, so running
+    it again on its own output changes nothing."""
     out.parent.mkdir(parents=True, exist_ok=True)
     ff = ffmpeg()
     if not ff:
@@ -127,24 +237,66 @@ def normalize(src: Path, out: Path, trim_start: float = 0, trim_end: float = 0,
         if src.resolve() != target.resolve():
             shutil.copyfile(src, target)
         return target
-    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"]
-    if trim_start:
-        cmd += ["-ss", str(trim_start)]
-    cmd += ["-i", str(src), "-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "44100"]
-    filters = []
-    if trim_end:
-        filters.append(f"areverse,atrim=start={trim_end},areverse")
-    if loudnorm:
-        filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
-    if filters:
-        cmd += ["-af", ",".join(filters)]
-    if duration:
-        cmd += ["-t", str(duration)]
+    cfg = _cfg(cfg)
+    target_i, tp = float(cfg["loudness_target"]), float(cfg["true_peak"])
+    lead_min, tail_min = float(cfg["lead_silence"]), float(cfg["tail_silence"])
     out = out.with_suffix(".mp3")
-    tmp = out.with_name(out.stem + ".tmp.mp3")
-    cmd += ["-codec:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "0", str(tmp)]
-    run(cmd)
-    tmp.replace(out)
+    # (a) decode + trims
+    keep = None
+    if trim_end:
+        total = probe_duration(src)
+        if total is not None:
+            keep = max(total - trim_start - trim_end, 0.1)
+    if duration:
+        keep = min(keep, duration) if keep else duration
+    with tempfile.TemporaryDirectory(prefix="lunii-norm-") as tmpd:
+        tmp = Path(tmpd)
+        raw = tmp / "raw.wav"
+        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"]
+        if trim_start:
+            cmd += ["-ss", str(trim_start)]
+        cmd += ["-i", str(src), "-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "44100"]
+        if keep:
+            cmd += ["-t", f"{keep:.3f}"]
+        run(cmd + [str(raw)])
+        # (b) two-pass loudnorm
+        loud = raw
+        stats = _loudnorm_pass1(ff, raw, target_i, tp) if loudnorm else None
+        if stats:
+            loud = tmp / "loud.wav"
+            flt = (f"loudnorm=I={target_i}:TP={tp}:LRA=11:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
+                   f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
+                   f":offset={stats['target_offset']}:linear=true")
+            run([ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw), "-af", flt,
+                 "-ar", "44100", "-ac", "1", str(loud)])
+        elif loudnorm:
+            print(f"warning: could not measure the loudness of {src.name}, left as is", file=sys.stderr)
+        # (b2) short voice clips are often peak-limited: linear loudnorm cannot reach the target. Add the missing gain
+        # and catch the peaks with a limiter instead of leaving the clip too quiet.
+        info = analyze(loud)
+        if loudnorm and info["lufs"] is not None and info["lufs"] < target_i - 1.0:
+            gain = target_i - info["lufs"]
+            limit = 10 ** ((tp - 0.5) / 20)
+            boosted = tmp / "boost.wav"
+            run([ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(loud), "-af",
+                 f"volume={gain:.2f}dB,alimiter=limit={limit:.3f}:level=disabled:attack=2:release=50",
+                 "-ar", "44100", "-ac", "1", str(boosted)])
+            loud = boosted
+            info = analyze(loud)
+        # (c) silence at both ends
+        filters = []
+        if info["lead_silence"] < lead_min:
+            filters.append(f"adelay={math.ceil((lead_min - info['lead_silence']) * 1000) + 20}:all=1")
+        if info["tail_silence"] < tail_min:
+            filters.append(f"apad=pad_dur={tail_min - info['tail_silence'] + 0.02:.3f}")
+        # (d) encode
+        enc = out.with_name(out.stem + ".tmp.mp3")
+        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(loud), "-vn", "-map_metadata", "-1"]
+        if filters:
+            cmd += ["-af", ",".join(filters)]
+        cmd += ["-ac", "1", "-ar", "44100", "-codec:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "0", str(enc)]
+        run(cmd)
+        enc.replace(out)
     return out
 
 
@@ -159,8 +311,65 @@ def loudness(path: Path) -> float | None:
 
 
 def fetch(source: str, out: Path, index: int = 0, allow_any_license: bool = False,
-          trim_start: float = 0, trim_end: float = 0, loudnorm: bool = False,
-          duration: float | None = None) -> Path:
+          trim_start: float = 0, trim_end: float = 0, loudnorm: bool = True,
+          duration: float | None = None, cfg: dict | None = None) -> Path:
     with tempfile.TemporaryDirectory(prefix="lunii-") as tmp:
         src = resolve(source, Path(tmp), index, allow_any_license)
-        return normalize(src, out, trim_start, trim_end, loudnorm, duration)
+        return normalize(src, out, trim_start, trim_end, loudnorm, duration, cfg)
+
+
+# Advert handling (podcasts often glue a variable advert in front of the episode)
+ADVERT_TOLERANCE = 1.5      # |measured - trims - expected| below this: the download is clean
+ADVERT_MAX = 180.0          # a longer excess is not an advert, something else is wrong
+MAX_DOWNLOADS = 4
+
+
+def fetch_checked(source: str, out: Path, expected_duration: float, index: int = 0,
+                  allow_any_license: bool = False, trim_start: float = 0, trim_end: float = 0,
+                  loudnorm: bool = True, duration: float | None = None, cfg: dict | None = None) -> tuple[Path, dict]:
+    """fetch() that compares the downloaded length with the feed's expected duration.
+
+    diff = measured - trim_start - trim_end - expected. Up to MAX_DOWNLOADS downloads (adverts change between
+    requests): the first with |diff| < 1.5 s wins; otherwise the smallest positive diff < 180 s is kept and that
+    many seconds are cut at the start (advert_trim). diff < -1.5 s means a truncated download: try again.
+    Returns (file, info) with info = {measured, diff, advert_trim, attempts, matched, warning}."""
+    is_local = Path(source).exists()
+    attempts = []   # (diff, measured, file)
+    with tempfile.TemporaryDirectory(prefix="lunii-") as tmp:
+        for i in range(1 if is_local else MAX_DOWNLOADS):
+            sub = Path(tmp) / f"try{i}"
+            sub.mkdir()
+            src = resolve(source, sub, index, allow_any_license)
+            measured = probe_duration(src)
+            if measured is None:   # no ffmpeg: cannot check
+                return normalize(src, out, trim_start, trim_end, loudnorm, duration, cfg), {
+                    "measured": None, "diff": None, "advert_trim": None, "attempts": i + 1, "matched": None,
+                    "warning": "durée non vérifiée (ffmpeg absent)"}
+            diff = measured - trim_start - trim_end - expected_duration
+            attempts.append((diff, measured, src))
+            if abs(diff) < ADVERT_TOLERANCE:
+                break
+        info = {"attempts": len(attempts), "advert_trim": None, "warning": None}
+        clean = next((a for a in attempts if abs(a[0]) < ADVERT_TOLERANCE), None)
+        if clean:
+            diff, measured, src = clean
+            info.update(measured=round(measured, 2), diff=round(diff, 2), matched=True)
+            advert = 0.0
+        else:
+            over = [a for a in attempts if ADVERT_TOLERANCE <= a[0] < ADVERT_MAX]
+            if over:
+                diff, measured, src = min(over, key=lambda a: a[0])
+                advert = round(diff, 1)
+                info.update(measured=round(measured, 2), diff=round(diff, 2), advert_trim=advert, matched=True,
+                            warning=f"publicité probable: {advert:.1f} s coupées au début "
+                                    f"(aucun des {len(attempts)} téléchargements n'a la durée attendue)")
+            else:
+                diff, measured, src = min(attempts, key=lambda a: abs(a[0]))
+                advert = 0.0
+                info.update(measured=round(measured, 2), diff=round(diff, 2), matched=False,
+                            warning=f"durée mesurée {measured:.0f} s très différente de la durée attendue "
+                                    f"{expected_duration:.0f} s (écart {diff:+.0f} s): fichier tronqué ou mauvais épisode ?")
+        if info["warning"]:
+            print(f"warning: {info['warning']}", file=sys.stderr)
+        result = normalize(src, out, trim_start + advert, trim_end, loudnorm, duration, cfg)
+    return result, info

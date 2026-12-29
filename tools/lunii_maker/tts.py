@@ -13,18 +13,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import audio
+from . import audio, config
 from .util import ffmpeg, http
 
 ENGINES = ("chatterbox", "edge", "sapi", "elevenlabs")
 WORKER = Path(__file__).resolve().parent / "tts_worker.py"
 
 
-def _finish(raw: Path, out: Path) -> Path:
+def _finish(raw: Path, out: Path, cfg: dict | None = None) -> Path:
     """Normalize the engine output to mono 44.1k mp3 when ffmpeg is there, else keep the raw format.
     Loudness is normalized too: cloned voices follow the reference recording, which is often quiet."""
     if ffmpeg():
-        return audio.normalize(raw, out.with_suffix(".mp3"), loudnorm=True)
+        return audio.normalize(raw, out.with_suffix(".mp3"), loudnorm=True, cfg=cfg)
     target = out.with_suffix(raw.suffix)
     raw.replace(target)
     return target
@@ -88,14 +88,18 @@ RAW_EXT = {"chatterbox": ".wav", "edge": ".mp3", "sapi": ".wav", "elevenlabs": "
 IMPL = {"chatterbox": _chatterbox, "edge": _edge, "sapi": _sapi, "elevenlabs": _elevenlabs}
 
 
-# Clips are normalized to -16 LUFS. Far below that means a glitch (e.g. a click when chatterbox forces the end
-# of a clip) took the whole peak budget, so the voice itself stayed quiet.
-QUIET_LUFS = -21.0
+# Clips are normalized to cfg loudness_target (-16 LUFS). More than 5 LU below means a glitch (e.g. a click when
+# chatterbox forces the end of a clip) took the whole peak budget, so the voice itself stayed quiet.
+QUIET_LUFS = config.DEFAULTS["loudness_target"] - 5
 
 
-def _too_quiet(path: Path) -> bool:
+def _quiet_lufs(cfg: dict | None) -> float:
+    return float(cfg["loudness_target"]) - 5 if cfg else QUIET_LUFS
+
+
+def _too_quiet(path: Path, cfg: dict | None = None) -> bool:
     level = audio.loudness(path)
-    return level is not None and level < QUIET_LUFS
+    return level is not None and level < _quiet_lufs(cfg)
 
 
 def synthesize(items: list[tuple[str, Path]], cfg: dict, engine: str | None = None, retries: int = 2) -> list[Path]:
@@ -108,7 +112,7 @@ def synthesize(items: list[tuple[str, Path]], cfg: dict, engine: str | None = No
         return []
     results = _synthesize_once(items, cfg, engine)
     for _ in range(retries if engine == "chatterbox" else 0):
-        quiet = [i for i, p in enumerate(results) if _too_quiet(p)]
+        quiet = [i for i, p in enumerate(results) if _too_quiet(p, cfg)]
         if not quiet:
             break
         print(f"{len(quiet)} clip(s) too quiet (audio glitch), generating them again...", file=sys.stderr)
@@ -120,8 +124,8 @@ def synthesize(items: list[tuple[str, Path]], cfg: dict, engine: str | None = No
             else:
                 new.unlink()
     for p in results:
-        if _too_quiet(p):
-            print(f"warning: {p} is still quiet ({audio.loudness(p):.1f} LUFS, target -16): listen to it", file=sys.stderr)
+        if _too_quiet(p, cfg):
+            print(f"warning: {p} is still quiet ({audio.loudness(p):.1f} LUFS, target {cfg['loudness_target']}): listen to it", file=sys.stderr)
     return results
 
 
@@ -133,7 +137,7 @@ def _synthesize_once(items: list[tuple[str, Path]], cfg: dict, engine: str) -> l
         results = []
         for (_, raw), (_, out) in zip(jobs, items):
             out.parent.mkdir(parents=True, exist_ok=True)
-            results.append(_finish(raw, out))
+            results.append(_finish(raw, out, cfg))
         return results
 
 

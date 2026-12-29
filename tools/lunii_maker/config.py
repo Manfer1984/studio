@@ -29,6 +29,15 @@ DEFAULTS = {
     # Python interpreter of the separate venv holding the heavy local TTS engines
     "tts_python": str(Path(__file__).resolve().parent.parent / ".venv-tts" / "Scripts" / "python.exe"),
     "menu_text": "Choisis une histoire avec la molette.",
+    # Zip file name (without .zip). Placeholders: {title} {author} {age} {age_min} {age_max} {version} {language}
+    "zip_name_template": "{title} - {author} - {age}+ - v{version}",
+    # Default minimum age when a pack does not say
+    "age_min": 3,
+    # Audio: integrated loudness (LUFS), true peak ceiling (dBTP), silence guaranteed at start / end (seconds)
+    "loudness_target": -16,
+    "true_peak": -1.0,
+    "lead_silence": 0.5,
+    "tail_silence": 0.3,
 }
 
 ENV_MAP = {

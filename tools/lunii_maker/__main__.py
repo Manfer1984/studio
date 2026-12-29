@@ -11,12 +11,20 @@ from pathlib import Path
 
 import requests
 
-from . import audio, config, device, images, pack, sources, tts
-from .util import ffmpeg, run
+from . import audio, config, device, images, pack, quality, sources, tts
+from .util import ffmpeg, parse_duration, render_zip_name, run
+
+
+def _duration_arg(text: str) -> float:
+    secs = parse_duration(text)
+    if secs is None:
+        raise argparse.ArgumentTypeError(f"not a duration: {text}")
+    return float(secs)
 
 
 def _print(obj):
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(obj, indent=2, ensure_ascii=False))
 
 
@@ -75,19 +83,30 @@ def cmd_search_image(args, cfg):
 
 def cmd_fetch_audio(args, cfg):
     out, meta, story = _pack_target(args, "audio")
-    result = audio.fetch(args.source, out, args.index, args.allow_any_license,
-                         args.trim_start, args.trim_end, args.normalize, args.max_duration)
+    normalize = not args.no_normalize
+    info = None
+    if args.expected_duration is not None:
+        result, info = audio.fetch_checked(args.source, out, args.expected_duration, args.index, args.allow_any_license,
+                                           args.trim_start, args.trim_end, normalize, args.max_duration, cfg)
+    else:
+        result = audio.fetch(args.source, out, args.index, args.allow_any_license,
+                             args.trim_start, args.trim_end, normalize, args.max_duration, cfg)
     if meta is not None:
         src = {"url": args.source, "license": args.license, "page": args.page}
         if story is not None:
             story["audio_source"], story["license"] = src, args.license or story.get("license")
+            story["trim_start"], story["trim_end"] = args.trim_start, args.trim_end
+            if args.expected_duration is not None:
+                story["expected_duration"] = args.expected_duration
+                story["advert_trim"] = info["advert_trim"]
         pack.save(Path(args.pack), meta)
-    _print({"file": str(result)})
+    _print({"file": str(result), **({"check": info} if info else {})})
 
 
 def cmd_fetch_image(args, cfg):
     out, meta, story = _pack_target(args, "image")
-    result = images.fetch(args.source, out, args.fit)
+    result = images.fetch(args.source, out, args.fit, args.style)
+    warnings = images.check(result)
     if meta is not None:
         src = {"url": args.source, "license": args.license, "creator": args.creator, "page": args.page}
         if story is not None:
@@ -95,7 +114,11 @@ def cmd_fetch_image(args, cfg):
         else:
             meta["cover_image_source"] = src
         pack.save(Path(args.pack), meta)
-    _print({"file": str(result)})
+    _print({"file": str(result), "style": args.style, "warnings": warnings})
+
+
+def cmd_search_pictogram(args, cfg):
+    _print(images.search_openmoji(args.keyword, args.limit))
 
 
 def cmd_tts(args, cfg):
@@ -143,20 +166,73 @@ def cmd_fill(args, cfg):
     _print({"generated": [str(f) for f in files], "status": pack.status(Path(args.pack))})
 
 
+def _quality_exit(q: dict, force: bool) -> bool:
+    return bool(q["errors"]) and not force
+
+
 def cmd_build(args, cfg):
+    pack_dir = Path(args.pack)
     library = None if args.no_library else Path(args.library or cfg["library_dir"])
-    out = pack.build(Path(args.pack), library)
+    before = quality.check(pack_dir, cfg)
+    if _quality_exit(before, args.force):
+        _print({"quality": before, "built": False})
+        sys.exit(1)
+    out = pack.build(pack_dir, library, cfg=cfg)
     problems = pack.verify(out)
-    _print({"zip": str(out), "problems": problems})
-    if problems:
+    after = quality.check(out, cfg, pack_dir=pack_dir)
+    _print({"zip": str(out), "airtable": str(pack_dir / f"{out.stem}.airtable.txt"), "problems": problems,
+            "quality_before": before, "quality_after": after})
+    if problems or _quality_exit(after, args.force):
         sys.exit(1)
 
 
 def cmd_verify(args, cfg):
     problems = pack.verify(Path(args.zip))
-    _print({"zip": args.zip, "ok": not problems, "problems": problems})
-    if problems:
+    q = quality.check(Path(args.zip), cfg)
+    _print({"zip": args.zip, "ok": not problems and q["ok"], "problems": problems, "quality": q})
+    if problems or not q["ok"]:
         sys.exit(1)
+
+
+def cmd_quality(args, cfg):
+    q = quality.check(Path(args.target), cfg, pack_dir=Path(args.pack) if args.pack else None)
+    if args.json:
+        _print(q)
+    else:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        for kind in ("errors", "warnings"):
+            for it in q[kind]:
+                print(f"[{kind[:-1]}] {it['criterion']} {it['code']}: {it['msg']}  -> {it['fix']}")
+        print("OK" if q["ok"] else "ERREURS")
+    if not q["ok"]:
+        sys.exit(1)
+
+
+def cmd_meta(args, cfg):
+    pack_dir = Path(args.pack)
+    meta = pack.load(pack_dir)
+    if args.author is not None:
+        meta["author"] = args.author
+    if args.age_min is not None:
+        meta["age_min"] = args.age_min
+    if args.age_max is not None:
+        meta["age_max"] = args.age_max
+    if args.description is not None:
+        meta["description"] = args.description
+    if args.night_mode is not None:
+        meta["night_mode"] = args.night_mode == "on"
+    if args.zip_name is not None:
+        meta["zip_name"] = args.zip_name or None
+        render_zip_name(meta, cfg)   # ValueError on unknown placeholder
+    pack.save(pack_dir, meta)
+    _print({k: meta.get(k) for k in ("title", "author", "age_min", "age_max", "language", "version", "night_mode",
+                                      "zip_name", "description")} | {"zip_name_rendered": render_zip_name(meta, cfg)})
+
+
+def cmd_upgrade(args, cfg):
+    _print(pack.upgrade(Path(args.pack), cfg, args.author, args.age_min, args.age_max, args.fix_audio, args.dry_run,
+                        Path(args.library) if args.library else None))
 
 
 def cmd_device(args, cfg):
@@ -215,6 +291,11 @@ def main(argv=None):
     s.add_argument("--limit", type=int, default=10)
     s.set_defaults(fn=cmd_search_image)
 
+    s = sub.add_parser("search-pictogram", help="search OpenMoji pictograms by English keyword (CC BY-SA 4.0)")
+    s.add_argument("keyword")
+    s.add_argument("--limit", type=int, default=10)
+    s.set_defaults(fn=cmd_search_pictogram)
+
     for name, fn, kind in (("fetch-audio", cmd_fetch_audio, "audio"), ("fetch-image", cmd_fetch_image, "image")):
         s = sub.add_parser(name, help=f"download {kind} (URL, local path{', archive:ID/file, YouTube, web page' if kind == 'audio' else ''}) and convert it")
         s.add_argument("source")
@@ -229,11 +310,16 @@ def main(argv=None):
             s.add_argument("--trim-start", type=float, default=0, help="seconds to cut at the start")
             s.add_argument("--trim-end", type=float, default=0, help="seconds to cut at the end")
             s.add_argument("--max-duration", type=float, help="keep at most N seconds")
-            s.add_argument("--normalize", action="store_true", help="loudness normalization")
+            s.add_argument("--no-normalize", action="store_true", help="skip loudness normalization (re-encode and start/end silence padding still apply)")
+            s.add_argument("--normalize", action="store_true", help="(default, kept for compatibility: no effect)")
+            s.add_argument("--expected-duration", type=_duration_arg,
+                           help="duration announced by the feed (seconds or [h:]mm:ss): detects and cuts a leading advert")
             s.add_argument("--allow-any-license", action="store_true")
         else:
             s.add_argument("--creator")
             s.add_argument("--fit", choices=("crop", "pad"), default="crop")
+            s.add_argument("--style", choices=images.STYLES, default="photo",
+                           help="photo (default) | pictogram (200x200 on black) | pictogram-white (line-art in white)")
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("tts", help="synthesize speech")
@@ -273,11 +359,38 @@ def main(argv=None):
     s.add_argument("pack")
     s.add_argument("--library", help="output folder (default: library_dir from config)")
     s.add_argument("--no-library", action="store_true", help="write the zip in the pack folder instead")
+    s.add_argument("--force", action="store_true", help="do not fail on quality errors")
     s.set_defaults(fn=cmd_build)
 
-    s = sub.add_parser("verify", help="check a pack zip")
+    s = sub.add_parser("verify", help="check a pack zip (structure + quality)")
     s.add_argument("zip")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("quality", help="quality criteria (metadata, audio, images, night mode) of a pack folder or zip")
+    s.add_argument("target", help="pack folder or zip")
+    s.add_argument("--pack", help="pack folder of a zip (enables metadata / zip name checks)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_quality)
+
+    s = sub.add_parser("meta", help="edit pack metadata (pack.json)")
+    s.add_argument("pack")
+    s.add_argument("--author", help="source / author, e.g. 'Radio France – France Inter'")
+    s.add_argument("--age-min", type=int)
+    s.add_argument("--age-max", type=int)
+    s.add_argument("--description", help="1-3 sentences")
+    s.add_argument("--night-mode", choices=("on", "off"))
+    s.add_argument("--zip-name", help="zip name template for this pack ('' to reset)")
+    s.set_defaults(fn=cmd_meta)
+
+    s = sub.add_parser("upgrade", help="bring an older pack folder to the current format (uuid never changes)")
+    s.add_argument("pack")
+    s.add_argument("--author")
+    s.add_argument("--age-min", type=int)
+    s.add_argument("--age-max", type=int)
+    s.add_argument("--fix-audio", action="store_true", help="re-normalize audio failing the criteria (originals kept in _orig/)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--library", help="library folder where the previous zip lives (default: library_dir from config)")
+    s.set_defaults(fn=cmd_upgrade)
 
     s = sub.add_parser("device", help="check, back up and repair the Lunii card (see device.py)",
                        description=device.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

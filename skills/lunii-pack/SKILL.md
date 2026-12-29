@@ -9,6 +9,16 @@ Turns a name ("Toudou", "Petit Ours Brun", "les fables de La Fontaine") into a m
 cover (image + spoken title) → "choose a story" prompt → wheel menu of stories (image + spoken title) → story audio.
 The result is a STUdio archive `.zip` placed in the STUdio library; the user then transfers it to the box from STUdio.
 
+## Quality criteria
+
+Every pack must meet 4 criteria. `build` and `verify` run `quality` and report errors and warnings.
+1. **Metadata.** The pack has an author/source, a minimum age, a 1-3 sentence French description, a version, and a zip name
+   made from the template (`{title} - {author} - {age}+ - v{version}`).
+2. **Audio.** Loudness about -16 LUFS, true peak at most -1 dBTP, 44.1 kHz, and 0.5 s of silence at the start. This is automatic
+   when audio is fetched or generated.
+3. **Images.** 320x240 on a black background, few colours, simple shapes (a pictogram). Photos get warnings.
+4. **Night mode.** The pack plays its stories one after the other (one shared "stories" node, `nightModeAvailable` true).
+
 ## The tool
 
 All steps use the bundled CLI `lunii_maker` (Python). Run it from this skill's `scripts/` folder:
@@ -56,7 +66,11 @@ With `--auto`, take the best N without asking, and say which ones were chosen.
 ### 2. Create the pack folder
 ```
 scaffold "<Pack title>" --stories "<title 1>" "<title 2>" ... [--description "..."]
+meta <P> --author "<source>" --age-min 3 [--age-max N] --description "<1-3 short French sentences>"
 ```
+Collect the author/source (e.g. "Radio France – France Inter"), the minimum age (default 3) and a short factual, child-friendly
+description. Derive them from the feed when you can; ask the user only if unclear. The description must not repeat the title.
+`meta` also sets `--night-mode on|off` and `--zip-name <template>`.
 Use a short, child-friendly pack title (e.g. "Les histoires de Toudou"). Story titles are read aloud, so clean them up:
 - Remove episode numbers, show names and "(partie 1/2)" noise.
 - Keep the real story title.
@@ -66,17 +80,14 @@ Use a short, child-friendly pack title (e.g. "Les histoires de Toudou"). Story t
 
 ### 3a. Story audio
 ```
-fetch-audio "<url | archive:ID/file | local path | youtube url | page url>" --pack <P> --story <n> --license "<license>" --page "<source page>" [--normalize] [--trim-start S] [--trim-end S]
+fetch-audio "<url | archive:ID/file | local path | youtube url | page url>" --pack <P> --story <n> --license "<license>" --page "<source page>" [--expected-duration <seconds>] [--trim-start S] [--trim-end S] [--no-normalize]
 ```
-Podcasts often have intro and outro jingles. If the user wants them removed, use `--trim-start` / `--trim-end` (in seconds).
-Use `--normalize` when the sources have different volume levels.
-
-Adverts: some hosts (e.g. audiomeans) insert a ~30 s advert at the start of SOME downloads only, varying per request.
-The feed `duration` is the clean length. If the user reports adverts, never cut a fixed amount. Per episode: run
-`fetch-audio` without trim, measure `story.mp3` with ffprobe, then `fetch-audio` again with
-`--trim-start <trim + (measured - feed duration)>`, and repeat (up to 5 times) until `|measured - feed| < 1.5 s`.
-Do it in one background script over all episodes, report the cut per episode, rebuild, and ask the user to listen to
-one cut and one uncut episode.
+- Loudness normalization and 0.5 s of silence at the start are automatic. Use `--no-normalize` only for a good reason.
+- For podcasts, ALWAYS pass `--expected-duration <the feed duration in seconds>`. Some hosts (e.g. audiomeans) add a ~30 s advert
+  to some downloads only. The tool compares the length with the feed, downloads again if needed (up to 4 times), and cuts
+  an advert at the start if it cannot get a clean copy. It prints a warning when it cuts: tell the user, and ask them to
+  listen to one cut episode.
+- Podcasts often have intro and outro jingles. If the user wants them removed, use `--trim-start` / `--trim-end` (in seconds).
 
 ### 3b. Original story (when asked or as a fallback)
 Write a gentle French story for 3 to 7 year-olds:
@@ -87,13 +98,16 @@ Write a gentle French story for 3 to 7 year-olds:
 `fill` will read it aloud with the chosen voice. This is slow on CPU with chatterbox: expect about 10 minutes per story.
 
 ### 4. Images (320x240, converted automatically)
-- **Story image:** if a podcast episode has an `image`, use it:
-  `fetch-image <image url> --pack <P> --story <n>`.
-  Otherwise run `search-image "<story title or main character> illustration"`. Pick a picture that is child-friendly and clear at small size, from a
-  license that allows reuse (CC0, CC BY, CC BY-SA, public domain). Then:
-  `fetch-image <url> --pack <P> --story <n> --license "<license>" --creator "<creator>" --page "<page>"`.
-  Try 2 or 3 queries (French, then English) if the first results are poor.
-- **Cover:** use the show artwork or a character picture: `fetch-image <url> --pack <P> --cover ...`.
+- **Prefer a pictogram** (simple icon on black, clear on the small screen). Run `search-pictogram "<English keyword>"` (OpenMoji,
+  CC BY-SA 4.0), e.g. `wolf`, `moon`, `rainbow`. Then pass the result's url, license, creator and page:
+  `fetch-image <png url> --pack <P> --story <n> --style pictogram --license "<license>" --creator "<creator>" --page "<page>"`.
+  Use `--style pictogram-white` for black line-art.
+- **Photo or artwork** (podcast episode `image`, show artwork): use `--style pictogram` too, so it is fitted on black:
+  `fetch-image <image url> --pack <P> --story <n> --style pictogram`. Otherwise run `search-image "<story title or main
+  character> illustration"` and pick a clear, child-friendly picture with a license that allows reuse (CC0, CC BY, CC BY-SA,
+  public domain), then pass `--license --creator --page`. Try 2 or 3 queries (French, then English).
+- **Cover:** the show artwork or a character picture: `fetch-image <url> --pack <P> --cover --style pictogram ...`.
+- The tool prints image warnings (background not black, too many colours, too detailed). Report them to the user.
 - `--fit pad` keeps the whole picture (black bars). The default `crop` fills the screen.
 - If an image might not fit, describe it to the user and let them check it.
 
@@ -113,10 +127,13 @@ fill <P> [--engine chatterbox|edge|sapi|elevenlabs]
 ### 6. Build and report
 ```
 status <P>        # must show "missing": []
-build <P>         # writes <Pack title>.zip into the STUdio library and verifies it
+build <P>         # runs quality, writes the zip into the STUdio library, runs quality and verify on the zip
 ```
-Report to the user:
-- The zip path.
+`build` stops on quality errors (exit 1). Fix them, or use `--force` only if the user agrees. Report to the user:
+- The zip path and name, and the version.
+- Quality errors and warnings (by criterion, in plain words).
+- The path of `<P>/<zip name>.airtable.txt`: "à coller dans Airtable : rien n'est envoyé". The tool only writes this
+  text file. Never send anything to Airtable.
 - The list of stories with their sources and licenses (`<P>/CREDITS.txt`).
 - What was generated (voices, images).
 - The next step: open STUdio (STUdio.bat), find the pack in the library (left), check it in the editor/preview if they want, then
@@ -125,7 +142,24 @@ Report to the user:
 - Before the transfer, and again after the Lunii has played the new pack and is plugged back in, run `device check D:`
   (see below). It must say `"ok": true`.
 
-Running `build` again keeps the same pack UUID, so STUdio shows it as a new version and not as a duplicate pack.
+Running `build` again keeps the same pack UUID, so STUdio shows it as a new version and not as a duplicate pack. If the content
+changed, the version number goes up and the old zip of the same pack is removed from the library.
+
+### Night mode
+Night mode is on by default: the next story starts when one ends. It chains at most 10 stories: with more, `quality` warns
+and the pack still builds. The chaining is not confirmed on a real Lunii yet: ask the user to test it on the device
+(play story 1 to the end and see if story 2 follows) and to tell you the result.
+
+## Old packs (`upgrade`)
+Packs made before these criteria load fine, but they fail the checks. To bring one up to date (the pack UUID never changes):
+```
+upgrade <P> --author "<source>" --age-min 3 [--age-max N] [--dry-run]    # metadata and defaults, no audio change
+quality <P>                                                              # see what fails
+upgrade <P> --fix-audio                                                  # re-normalize only the files that fail
+meta <P> --description "<1-3 short French sentences>"
+build <P>                                                                # version goes up, old zip replaced
+```
+`--fix-audio` is slow (about a minute for a few stories) and keeps the originals once in `<P>/_orig/`.
 
 ## Lunii card problems (`device`)
 Symptom: the Lunii, or STUdio, finds no story after the Lunii was used and plugged in again. The STUdio log says
@@ -175,4 +209,5 @@ device check D: --restore-md <backup .md>          # if .md is empty: puts the b
 ## Rules
 - Content is for the family's private use on their own box. Never upload or share packs or downloaded audio.
 - Respect licenses. Record the source and license of every file with `--license/--page/--creator` so they end up in CREDITS.txt.
+- Never send anything to Airtable or any other service. The `.airtable.txt` file is for the user to paste.
 - Keep the user informed when a step is slow (downloads, chatterbox synthesis).

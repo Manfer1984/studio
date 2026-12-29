@@ -57,17 +57,58 @@ It then builds a `.zip` that STUdio shows in its library.
 ### Adverts in podcasts
 
 Some podcast hosts insert an advert (about 30 s) at the start of an episode when it is downloaded. It isn't in every
-download: the same episode can come with or without it, depending on the request. So cutting a fixed amount from
-every episode is wrong, because it cuts the real start of the episodes that came without an advert.
+download. The length given in the podcast feed is the length without the advert, so pass it as
+`fetch-audio --expected-duration <seconds>`. The tool then compares the length, downloads again (up to 4 times) to get a
+clean copy, and if it cannot, cuts the extra seconds at the start and prints a warning. Listen to one cut episode, then
+rebuild, transfer, check the card, and take a new snapshot (see below).
 
-The length given in the podcast feed is the length without the advert. If you hear adverts, ask Claude to remove
-them ("enlève les pubs"). For each episode, Claude then:
-1. downloads it and compares its length with the feed length;
-2. if it is longer, downloads it again and cuts exactly the extra seconds at the start;
-3. repeats until the length matches the feed (within about a second), and reports what was cut, episode by episode.
+## Quality criteria
 
-Then rebuild the pack and listen to the start of an episode that was cut and of one that wasn't. Transfer the new
-version, check the card, and take a new snapshot (see below).
+`build` and `verify` run `python -m lunii_maker quality <pack folder | zip> [--json]`. Errors stop `build` (unless `--force`).
+
+| Criterion | Error | Warning |
+|---|---|---|
+| 1. Metadata | no author, age or description; description equal to the title; zip name differs from the template | |
+| 2. Audio | start silence under 0.45 s; loudness more than 3 LU from -16 LUFS; true peak above -0.5 dBTP; not 44.1 kHz; length differs from the feed by more than 5 s | loudness 1.5-3 LU off; end silence under 0.2 s; advert gap 2-5 s |
+| 3. Images | wrong size or format | background not black; not on black; too many colours; too detailed |
+| 4. Night mode | night mode on but not available; stories not in one shared node; a story that leads to itself | more than 10 stories |
+
+No ffmpeg: the audio checks are skipped ("audio non vérifié").
+
+## Commands added for the criteria
+
+| Command | Use |
+|---|---|
+| `meta <pack> --author --age-min --age-max --description --night-mode on\|off --zip-name` | edit the pack metadata |
+| `upgrade <pack> [--author --age-min --age-max] [--fix-audio] [--dry-run] [--library]` | bring an old pack up to date (same UUID) |
+| `quality <folder\|zip> [--json]` | check the 4 criteria |
+| `build <pack> [--force]` | quality check, zip, quality check on the zip, `.airtable.txt` |
+| `search-pictogram "<english keyword>"` | find an OpenMoji pictogram (CC BY-SA 4.0) |
+| `fetch-image ... --style photo\|pictogram\|pictogram-white` | fit an image on black |
+| `fetch-audio ... --expected-duration S [--no-normalize]` | advert detection, loudness normalization |
+
+`build` writes `<pack folder>/<zip name>.airtable.txt`: a text to paste into Airtable (title, author, age, version, duration,
+description, stories, credits). Nothing is sent anywhere.
+
+## Config keys
+
+Set with `python -m lunii_maker config --set key=value`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `zip_name_template` | `{title} - {author} - {age}+ - v{version}` | also `{age_min} {age_max} {language}` |
+| `age_min` | 3 | default minimum age |
+| `loudness_target` | -16 | LUFS |
+| `true_peak` | -1.0 | dBTP |
+| `lead_silence` | 0.5 | seconds at the start of each audio file |
+| `tail_silence` | 0.3 | seconds at the end |
+
+## Tests
+
+```
+cd C:\studio\tools
+python -m unittest discover -s tests -t . -v
+```
 
 ## Keeping the Lunii safe
 
