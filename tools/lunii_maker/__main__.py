@@ -248,10 +248,15 @@ def cmd_device(args, cfg):
     elif args.action == "plan":
         res = device.plan(Path(args.target), Path(args.out or Path(args.target).with_suffix(".fix.json")),
                           Path(args.snapshot) if args.snapshot else None)
+    elif args.action == "fix":
+        res = device.fix(args.target, Path(args.backup_dir), Path(args.snapshot) if args.snapshot else None,
+                         args.yes, args.dry_run)
     else:
         res = device.apply(Path(args.target), args.drive)
     _print(res)
     if args.action == "check" and not res["ok"]:
+        sys.exit(1)
+    if args.action == "fix" and res["status"] not in ("healthy", "dry-run", "repaired"):
         sys.exit(1)
 
 
@@ -394,13 +399,16 @@ def main(argv=None):
 
     s = sub.add_parser("device", help="check, back up and repair the Lunii card (see device.py)",
                        description=device.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    s.add_argument("action", choices=["check", "snapshot", "image", "plan", "apply"])
+    s.add_argument("action", choices=["check", "snapshot", "image", "plan", "apply", "fix"])
     s.add_argument("target", help="drive (check, snapshot, image), card image (plan) or fix file (apply)")
     s.add_argument("out", nargs="?", help="snapshot file (snapshot), image file (image) or fix file (plan)")
     s.add_argument("--snapshot", help="plan: snapshot of the healthy card, to restore entries a wipe erased")
     s.add_argument("--partial", action="store_true",
                    help="image: copy only what plan/apply need (a few MB, seconds) instead of the whole card")
     s.add_argument("--drive", default="D:", help="Lunii drive for apply (default D:)")
+    s.add_argument("--backup-dir", default=r"C:\lunii-backup", help="fix: where the copy and snapshots are")
+    s.add_argument("--yes", action="store_true", help="fix: write without asking")
+    s.add_argument("--dry-run", action="store_true", help="fix: copy and plan, never write")
     s.add_argument("--restore-md", help="check: put this backup into an empty .md")
     s.add_argument("--save-md", help="check: save a copy of .md here")
     s.set_defaults(fn=cmd_device)

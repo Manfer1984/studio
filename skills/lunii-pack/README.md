@@ -86,6 +86,7 @@ No ffmpeg: the audio checks are skipped ("audio non vérifié").
 | `search-pictogram "<english keyword>"` | find an OpenMoji pictogram (CC BY-SA 4.0) |
 | `fetch-image ... --style photo\|pictogram\|pictogram-white` | fit an image on black |
 | `fetch-audio ... --expected-duration S [--no-normalize]` | advert detection, loudness normalization |
+| `device fix D: [--backup-dir DIR] [--snapshot FILE] [--yes] [--dry-run]` | one-step Lunii card repair (administrator PowerShell): check, partial copy, plan, confirmation, apply, check again |
 
 `build` writes `<pack folder>/<zip name>.airtable.txt`: a text to paste into Airtable (title, author, age, version, duration,
 description, stories, credits). Nothing is sent anywhere.
@@ -136,7 +137,9 @@ Run these from the `tools` folder of the studio repo (`cd C:\studio\tools`), wit
    - It needs no admin rights and changes nothing.
    - `"ok": true` means the card is fine.
    - `"packs"` is the number of stories on the Lunii. Compare it with what you expect.
-2. If it says `"ok": false`, don't transfer anything, don't play the Lunii, and follow the repair below.
+2. If it says `"ok": false`, don't transfer anything, don't play the Lunii, and run the one-step repair in a PowerShell
+   window opened with **Run as administrator**: `python -m lunii_maker device fix D:` (add `--dry-run` to only look).
+   It copies, plans, shows what it would write and asks before writing. If it refuses, send its output to Claude.
 3. If it says `"ok": true` and you changed something (a transfer), save a **snapshot** of the healthy folder. It needs
    a PowerShell window opened with **Run as administrator**, and it reads only:
    `python -m lunii_maker device snapshot D:`

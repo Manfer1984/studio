@@ -15,6 +15,10 @@ Lunii shows no story, although every file is still on the card. The next time th
     device plan card.img fix.json
                                  no admin. Works on the copy only (full or partial): builds the repaired root folder, prints the result
     device apply fix.json        admin. Writes the planned bytes, only if the card still matches the copy
+    device fix D: [--backup-dir DIR] [--snapshot FILE] [--yes] [--dry-run]
+                                 admin. All of the above in one step: check, partial copy, plan with the newest matching
+                                 snapshot, summary, confirmation, apply, check again. Refuses (writes nothing) if the
+                                 result lacks .md/.pi/.content/.cfg/.logo or the .pi size differs from the snapshot
 
 The repair makes the hidden entries visible again (zeros -> free entries), rebuilds a lost long name (".logo", ...),
 frees a duplicate "System Volume Information" and moves the remaining one to the end of the folder.
@@ -511,36 +515,84 @@ def snapshot(drive: str, out: Path | None = None) -> dict:
     return {"snapshot": str(out), "names": names, "packs": res.get("packs")}
 
 
-def apply(fix_file: Path, drive: str) -> dict:
+class _Dev:
+    """Raw volume handle (Windows, administrator). Tests use _FileDev, which has the same methods on a plain file."""
+
+    def __init__(self, drive: str, write: bool):
+        self.k32, self.h = _volume(drive, write)
+
+    def read(self, off: int, n: int) -> bytes:
+        return _io(self.k32, self.h, off, n=n)
+
+    def write(self, off: int, data: bytes):
+        _io(self.k32, self.h, off, data=data)
+        self.k32.FlushFileBuffers(self.h)
+
+    def lock(self) -> bool:
+        return bool(self.k32.DeviceIoControl(self.h, 0x90018, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None))
+
+    def release(self):
+        self.k32.DeviceIoControl(self.h, 0x90020, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None)  # dismount: re-read
+        self.k32.DeviceIoControl(self.h, 0x9001C, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None)  # unlock
+
+    def close(self):
+        self.k32.CloseHandle(self.h)
+
+
+class _FileDev:
+    def __init__(self, path: Path, write: bool = False):
+        self.f = open(path, "r+b" if write else "rb")
+
+    def read(self, off: int, n: int) -> bytes:
+        self.f.seek(off)
+        b = self.f.read(n)
+        if len(b) != n:
+            raise OSError("short read")
+        return b
+
+    def write(self, off: int, data: bytes):
+        self.f.seek(off)
+        self.f.write(data)
+        self.f.flush()
+
+    def lock(self) -> bool:
+        return True
+
+    def release(self):
+        pass
+
+    def close(self):
+        self.f.close()
+
+
+def apply(fix_file: Path, drive: str, dev_factory=None) -> dict:
+    """`dev_factory(write: bool)` returns the device object; default is the raw volume of `drive`."""
     fix = json.loads(fix_file.read_text(encoding="utf-8"))
     before, after = bytes.fromhex(fix["before"]), bytes.fromhex(fix["after"])
-    k32, h = _volume(drive, write=True)
+    dev = dev_factory(True) if dev_factory else _Dev(drive, True)
     try:
-        if _io(k32, h, 0, n=512) != bytes.fromhex(fix["boot_sector"]):
+        if dev.read(0, 512) != bytes.fromhex(fix["boot_sector"]):
             raise RuntimeError(f"drive {drive} is not the card of {fix['image']}: nothing written")
-        if not k32.DeviceIoControl(h, 0x90018, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None):
+        if not dev.lock():
             raise RuntimeError("the card is in use: close STUdio and any File Explorer window on it, then retry")
-        current = _io(k32, h, fix["offset"], n=len(before))
+        current = dev.read(fix["offset"], len(before))
         if current == after:
             status = "already repaired"
         elif current != before:
             raise RuntimeError("the card changed since the copy was made: make a new copy and plan again. "
                                "Nothing written")
         elif bad := [g["name"] for g in fix.get("guards", [])
-                     if hashlib.sha256(_read_big(lambda o, n: _io(k32, h, o, n=n), g["offset"], g["length"])
-                                       ).hexdigest() != g["sha256"]]:
+                     if hashlib.sha256(_read_big(dev.read, g["offset"], g["length"])).hexdigest() != g["sha256"]]:
             raise RuntimeError(f"the card changed since the copy was made ({', '.join(bad)} differ): make a new copy "
                                "and plan again. Nothing written")
         else:
-            _io(k32, h, fix["offset"], data=after)
-            k32.FlushFileBuffers(h)
-            if _io(k32, h, fix["offset"], n=len(after)) != after:
+            dev.write(fix["offset"], after)
+            if dev.read(fix["offset"], len(after)) != after:
                 raise RuntimeError("read-back check failed: restore the copy and ask for help")
             status = "repaired"
-        k32.DeviceIoControl(h, 0x90020, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None)  # dismount: re-read
-        k32.DeviceIoControl(h, 0x9001C, None, 0, None, 0, ctypes.byref(ctypes.c_ulong()), None)  # unlock
+        dev.release()
     finally:
-        k32.CloseHandle(h)
+        dev.close()
     return {"drive": drive, "status": status, "bytes": len(after)}
 
 
@@ -587,4 +639,173 @@ def check(drive: str, restore_md: Path | None = None, save_md: Path | None = Non
             res["advice"].append(f"'{SVI}' comes before {', '.join(after_svi)}: harmless by itself, but it usually "
                                  "means the Lunii wiped its root folder once. `device plan` moves it to the end")
     res["ok"] = not res["problems"]
+    return res
+
+
+# ------------------------------------------------------------------ fix: copy + plan + apply in one step
+ADMIN_HELP = ("cannot read the card: close this window, open PowerShell with 'Run as administrator' "
+              "(right click on PowerShell > Run as administrator) and run the same command again")
+REQUIRED = (".md", ".pi", ".content", ".cfg", ".logo")
+
+
+def check_image(path: Path) -> dict:
+    """`check` for a device that is a file (tests): same verdict from the root folder, without Windows' file API."""
+    with Fat32(path) as vol:
+        names = {x["name"]: x for x in list_names(vol.read_at(vol.cluster_offset(vol.root), vol.cs))}
+    problems = [f"{n} missing" for n in (".md", ".pi", ".content") if n not in names]
+    res = {"drive": str(path), "problems": problems, "advice": []}
+    if ".pi" in names:
+        res["packs"] = names[".pi"]["size"] // 16
+    res["ok"] = not problems
+    return res
+
+
+def _sizes(after: list[str]) -> dict:
+    import re
+    out = {}
+    for a in after:
+        m = re.match(r"^(.*) \((\d+) bytes\)$", a)
+        out[m.group(1) if m else a.rstrip("/")] = int(m.group(2)) if m else None
+    return out
+
+
+def _snapshot_candidates(backup_dir: Path, snapshot: Path | None) -> list[Path]:
+    if snapshot:
+        return [Path(snapshot)]
+    return sorted(Path(backup_dir).glob("snapshot-*.json"), reverse=True)
+
+
+def fix(drive: str, backup_dir: Path = Path(r"C:\lunii-backup"), snapshot: Path | None = None, yes: bool = False,
+        dry_run: bool = False, *, dev_factory=None, check_fn=None, confirm=input, interactive: bool | None = None,
+        say=None, settle: float = 2.0, now=None) -> dict:
+    """One-step repair: check, partial copy, plan (with the newest matching snapshot), summary, confirmation, apply,
+    check again. Nothing is written to the card unless every safety rule passes. Human text goes through `say`
+    (stderr by default); the returned dict is the JSON result."""
+    say = say or (lambda m="": print(m, file=sys.stderr, flush=True))
+    check_fn = check_fn or check
+    if interactive is None:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    res: dict = {"drive": drive, "status": None}
+
+    before = check_fn(drive)
+    res["check"] = before
+    if before["ok"]:
+        say(f"La carte {drive} est en bon état (check ok, {before.get('packs')} histoires). Rien n'est écrit.")
+        res["status"] = "healthy"
+        return res
+    for p in before["problems"]:
+        say(f"Problème : {p}")
+
+    backup_dir = Path(backup_dir)
+    stamp = (now or time.localtime)()
+    letter = drive.rstrip(":\\")
+    copy = backup_dir / f"lunii-{letter}-{time.strftime('%Y-%m-%d-%H%M%S', stamp)}.partial"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dev = dev_factory(False) if dev_factory else _Dev(drive, False)
+        try:
+            info = build_partial(dev.read, copy, source=drive)
+        finally:
+            dev.close()
+    except PermissionError as e:
+        say(ADMIN_HELP)
+        res.update(status="not-admin", error=str(e))
+        return res
+    res["copy"] = str(copy)
+    say(f"Copie partielle : {copy} ({info['bytes']:,} octets)")
+
+    with Fat32(copy) as vol:
+        boot = vol.boot
+    used, skipped = None, []
+    for cand in _snapshot_candidates(backup_dir, snapshot):
+        try:
+            snap = json.loads(cand.read_text(encoding="utf-8"))
+            ok = bytes.fromhex(snap["boot_sector"]) == boot
+        except (OSError, ValueError, KeyError):
+            ok = False
+        if ok:
+            used = (cand, snap)
+            break
+        skipped.append(str(cand))
+    refusals, warnings = [], []
+    if snapshot and used is None:
+        refusals.append(f"{snapshot} is not a usable snapshot of this card")
+    elif used is None:
+        warnings.append("pas de snapshot utilisable pour cette carte: plan sans snapshot (les entrées effacées "
+                        "ne pourront pas être restaurées)")
+    res["snapshot"] = str(used[0]) if used else None
+    if skipped:
+        res["snapshots_skipped"] = skipped
+
+    fix_file = copy.with_suffix(".fix.json")
+    pl = plan(copy, fix_file, used[0] if used else None)
+    res["plan"] = pl
+    sizes = _sizes(pl["after"])
+    pi_size = sizes.get(".pi")
+    packs_pi = pi_size // 16 if pi_size is not None else None
+    res["packs_from_pi"] = packs_pi
+    packs_snap = snap_pi = None
+    if used:
+        packs_snap = used[1].get("packs")
+        sroot = {x["name"]: x for x in list_names(bytes.fromhex(used[1]["root"]))}
+        snap_pi = sroot[".pi"]["size"] if ".pi" in sroot else None
+        if packs_snap is None and snap_pi is not None:
+            packs_snap = snap_pi // 16
+    res["packs_snapshot"] = packs_snap
+    lacking = [n for n in REQUIRED if n not in sizes]
+    if lacking:
+        refusals.append(f"after the repair the root folder still lacks {', '.join(lacking)}")
+    if pi_size is not None and snap_pi is not None and pi_size != snap_pi:
+        refusals.append(f".pi is {pi_size} bytes ({packs_pi} packs) but the snapshot says {snap_pi} bytes "
+                        f"({packs_snap} packs)")
+    if not pl.get("fix_file"):
+        refusals.append("nothing to repair in the root folder, yet the check fails")
+    res["warnings"], res["refusals"] = warnings, refusals
+
+    say("\nAvant :  " + ", ".join(pl["before"]))
+    say("Après :  " + ", ".join(pl["after"]))
+    for n in pl["notes"]:
+        say(f"Note : {n}")
+    say(f"Octets modifiés : {pl['changed_bytes']}")
+    say(f"Histoires d'après .pi : {packs_pi} ; dans le snapshot : {packs_snap}")
+    for w in warnings + ([pl["warning"]] if pl.get("warning") else []):
+        say(f"ATTENTION : {w}")
+
+    if refusals:
+        for r in refusals:
+            say(f"REFUS : {r}")
+        say("Rien n'a été écrit sur la carte. Envoyez tout ce texte (et le JSON) à Claude.")
+        res["status"] = "refused"
+        return res
+    if dry_run:
+        say("--dry-run : rien n'est écrit.")
+        res["status"] = "dry-run"
+        return res
+    apply_cmd = f'cd C:\\studio\\tools; python -m lunii_maker device apply "{fix_file}" --drive {drive}'
+    if not yes:
+        if not interactive:
+            say("Pas de console interactive et pas de --yes : rien n'est écrit. Pour écrire, lancez :\n  " + apply_cmd)
+            res.update(status="not-confirmed", apply_command=apply_cmd)
+            return res
+        if confirm(f"Écrire la réparation sur {drive} ? (oui/non) ").strip().lower() not in ("oui", "o", "yes", "y"):
+            say("Annulé : rien n'est écrit.")
+            res["status"] = "cancelled"
+            return res
+
+    try:
+        res["apply"] = apply(fix_file, drive, dev_factory)
+    except PermissionError as e:
+        say(ADMIN_HELP)
+        res.update(status="not-admin", error=str(e))
+        return res
+    except RuntimeError as e:
+        say(f"ÉCHEC : {e}")
+        res.update(status="apply-failed", error=str(e))
+        return res
+    if settle:
+        time.sleep(settle)
+    res["check_after"] = check_fn(drive)
+    res["status"] = "repaired" if res["check_after"]["ok"] else "repaired-but-check-fails"
+    say(f"Après réparation : check ok = {res['check_after']['ok']}, {res['check_after'].get('packs')} histoires. "
+        "Débranchez proprement la Lunii (éjecter) avant de la rallumer.")
     return res

@@ -182,7 +182,23 @@ Routine for the user:
 - To unplug: eject in Windows, then turn the Lunii off while it is still connected, then unplug. This does NOT prevent the
   wipe (the fifth one happened with it), so the check and the snapshot are what matter.
 
-**Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments. Instead:
+**Never run `chkdsk /f` and never format first.** chkdsk turns the hidden files into FOUND.000 fragments.
+
+**First thing to give the user on `"ok": false`: `device fix D:`** (one step, administrator PowerShell, close STUdio and
+Explorer first). Exact paste-ready line:
+```
+cd C:\studio\tools; C:\Users\manol\AppData\Local\Programs\Python\Python314\python.exe -m lunii_maker device fix D:
+```
+It checks the card (healthy: says so and writes nothing), makes a partial copy in `C:\lunii-backup\lunii-D-<date-time>.partial`,
+picks the newest `snapshot-*.json` that belongs to this card, plans, prints a summary (before/after, notes, changed
+bytes, packs from `.pi` vs the snapshot, warnings) plus the JSON, then asks "Écrire la réparation sur D: ? (oui/non)",
+applies with the same guards as `apply`, and checks again. Flags: `--backup-dir`, `--snapshot <file>`, `--yes` (no
+question), `--dry-run` (never writes). It refuses, writes nothing and exits non-zero if "after" lacks `.md`, `.pi`,
+`.content`, `.cfg` or `.logo`, or if the `.pi` size differs from the snapshot; without an interactive console and without
+`--yes` it only prints the `apply` command. **Rule: Claude reads the printed result before anything else**: ask the user
+to paste it, and on a refusal do not improvise a write, analyse it (manual path below).
+
+Manual fallback, step by step:
 ```
 device check D:                                    # no admin: what is visible, is .md empty, how many packs
 device snapshot D:                                  # ADMIN, read-only: save the healthy root folder (a few KB)
