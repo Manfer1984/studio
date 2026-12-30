@@ -147,8 +147,11 @@ changed, the version number goes up and the old zip of the same pack is removed 
 
 ### Night mode
 Night mode is on by default: the next story starts when one ends. It chains at most 10 stories: with more, `quality` warns
-and the pack still builds. The chaining is not confirmed on a real Lunii yet: ask the user to test it on the device
-(play story 1 to the end and see if story 2 follows) and to tell you the result.
+and the pack still builds. Confirmed on the user's Lunii (2026-12-30, Petit Lapin packs): the stories chain when night
+mode is switched on in the Lunii's own settings (long press on the Home button, then the night mode option). If a user
+says the stories stop at the end, tell them to switch it on there; nothing in the pack needs changing. Don't edit `.cfg`.
+Voice clips: Chatterbox often ends a take with a short blip or breath; `fill` trims these, but ask the user to listen to the
+cover and menu clips, and regenerate (delete + `fill`) any that still sound wrong.
 
 ## Old packs (`upgrade`)
 Packs made before these criteria load fine, but they fail the checks. To bring one up to date (the pack UUID never changes):

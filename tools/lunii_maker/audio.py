@@ -207,6 +207,9 @@ WORD_GAP = 0.12           # gaps shorter than this stay inside one segment (betw
 NOISE_GAP = 0.20          # a segment this far (s) from the speech before/after it may be a breath ...
 NOISE_BELOW_REF = 12.0    # ... when its peak is at least this many dB under the speech level
 NOISE_MEAN_BELOW_REF = 16.0   # ... or when its mean level is at least this many dB under it
+BLIP_MAX = 0.12           # a trailing blip this short (s) ...
+BLIP_GAP = 0.08           # ... separated from the speech by this gap (s) ...
+BLIP_BELOW_REF = 15.0     # ... and peaking this many dB under the speech level is a click/breath, not a word
 TRIM_KEEP = 0.10          # seconds kept after the last (before the first) real segment
 TRIM_FADE = 0.05          # fade out/in inside that margin
 
@@ -249,6 +252,31 @@ def _quiet(seg, ref: float) -> bool:
     return seg[2] < ref - NOISE_BELOW_REF or seg[3] < ref - NOISE_MEAN_BELOW_REF
 
 
+def _trim_tail_blips(profile: dict, end: float) -> float:
+    """Chatterbox often ends a clip with a tiny quiet blip 80-120 ms after the last word (shorter than WORD_GAP, so
+    the segments are merged). Look at the envelope with a finer gap and move `end` back before such blips."""
+    env, ref = profile.get("env"), profile["ref"]
+    if not env:
+        return end
+    thr, fine = ref - ACTIVE_BELOW_REF, int(0.05 / ENV_FRAME)
+    runs: list[list[int]] = []
+    last_frame = min(int(round(end / ENV_FRAME)), len(env)) - 1
+    for i in range(last_frame + 1):
+        if env[i] > thr:
+            if runs and i - runs[-1][1] <= fine:
+                runs[-1][1] = i
+            else:
+                runs.append([i, i])
+    while len(runs) > 1:
+        a, b = runs[-1]
+        gap = (a - runs[-2][1] - 1) * ENV_FRAME
+        if (b - a + 1) * ENV_FRAME <= BLIP_MAX and gap >= BLIP_GAP and max(env[a:b + 1]) < ref - BLIP_BELOW_REF:
+            runs.pop()
+        else:
+            break
+    return min(end, (runs[-1][1] + 1) * ENV_FRAME) if runs else end
+
+
 def speech_span(profile: dict) -> tuple[float, float, list] | None:
     """(start, end, dropped) of the real speech. Segments are "solid" when close to the speech level. Quiet segments
     after the last solid one (or before the first) are breath/noise when a gap of NOISE_GAP separates the first of
@@ -268,7 +296,8 @@ def speech_span(profile: dict) -> tuple[float, float, list] | None:
     if first > 0 and segs[first][0] - segs[first - 1][1] >= NOISE_GAP:
         dropped += segs[:first]
         segs = segs[first:]
-    return segs[0][0], segs[-1][1], dropped
+    end = _trim_tail_blips(profile, segs[-1][1])
+    return segs[0][0], max(end, segs[0][0]), dropped
 
 
 def clean_speech(src: Path, out: Path) -> dict:

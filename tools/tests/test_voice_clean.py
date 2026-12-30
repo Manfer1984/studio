@@ -65,6 +65,18 @@ class VoiceCleanTests(unittest.TestCase):
         self.assertLess(after["duration"], 1.6)
         self.assertAlmostEqual(self.end_of_speech(out), 1.3, delta=0.08)
 
+    def test_short_blip_right_after_the_last_word_is_removed(self):
+        # Chatterbox tail: ~60 ms blip, 100 ms after the word (closer than WORD_GAP)
+        src = write(self.d / "a.wav", silence(0.3), tone(1.0), silence(0.1), noise(0.06, 0.02), silence(0.5))
+        end = self.end_of_speech(src)
+        self.assertLess(end, 1.4)
+        self.assertGreater(end, 1.25)
+
+    def test_short_soft_word_end_is_kept(self):
+        # a soft ending only 12 dB under the speech and 40 ms away is part of the word
+        src = write(self.d / "a.wav", silence(0.3), tone(1.0), silence(0.04), tone(0.08, 0.08), silence(0.5))
+        self.assertGreater(self.end_of_speech(src), 1.4)
+
     def test_chain_of_noise_bursts_is_removed(self):
         # bursts closer to each other than the gap rule, but the first one is far from the speech
         src = write(self.d / "a.wav", silence(0.3), tone(1.0), silence(0.4), noise(0.1, 0.02), silence(0.1),
